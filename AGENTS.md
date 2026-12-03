@@ -47,6 +47,12 @@ Run inside the active Isaac stack venv (`export OMNI_KIT_ACCEPT_EULA=Y` on first
 - **Global workflow skills**: follow `plan-issue`, `ship-issue`, and `verify-pr` against `-R AtticusZeller/RoboLab` for tracked work, `repo-docs` for documentation policy (keep plans and roadmaps in GitHub issues), `gh-cli` for GitHub APIs, and `remote-machines` for remote GPU hosts.
 - **Core references**: [docs/environment_registration.md](docs/environment_registration.md), [docs/policy.md](docs/policy.md), [policies/ai_native/DESIGN.md](policies/ai_native/DESIGN.md), [docs/frames.md](docs/frames.md), and [docs/data.md](docs/data.md).
 
+## Isaac Sim 5.0 on remote GPUs
+
+- Hydrate and verify Git LFS assets before starting Kit. Use `uv sync --locked --python 3.11 --extra isaac50 --extra test` in an isolated environment. Keep its cache and temporary files on the same volume as the environment. If a large NVIDIA wheel repeatedly fails to download, resume by byte range and check its `uv.lock` SHA-256 before installing it. See the [verified setup and recovery steps](https://github.com/AtticusZeller/RoboLab/issues/6).
+- If bundled Warp reports CUDA error 36 or cannot resolve `cuDeviceGetUuid` on an R580 driver, load Warp 1.8.1 from a separate target through `PYTHONPATH` for diagnostics. Verify both its import path and CUDA initialization. Leave the locked environment unchanged.
+- For camera diagnostics, use a separate Kit portable root and register the task by file path with `task_dirs=None`. If default MDL shaders fail, use `UsdPreviewSurface` overrides in the USD session layer only. Treat that run as a geometry and camera-path smoke test, not a color or texture benchmark. Track original-material rendering in [the MDL compiler follow-up](https://github.com/AtticusZeller/RoboLab/issues/7).
+
 ## Enforcement
 
 | Rule | Enforced by |
