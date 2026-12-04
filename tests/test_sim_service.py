@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -222,3 +223,269 @@ def test_websocket_single_controller_and_main_thread(monkeypatch):
         future = executor.submit(client)
         sim_service.serve_sim(SimService(), "127.0.0.1", 0, lambda: not finished.is_set())
         future.result()
+
+
+def _install_fake_load_task_deps(monkeypatch, tmp_path):
+    calls = {}
+    fake_cfg = SimpleNamespace(
+        seed=None,
+        instruction={"default": "Put the banana in the bowl"},
+        recorders=SimpleNamespace(record_bbox=object(), record_subtask_completion=object(), dataset_export_mode=None),
+        scene=SimpleNamespace(scene=SimpleNamespace(spawn=SimpleNamespace(usd_path="scene.usda"))),
+    )
+    fake_env = SimpleNamespace(
+        max_episode_length=50,
+        step_dt=1 / 15,
+        cfg=fake_cfg,
+        observation_manager=SimpleNamespace(active_terms={"image_obs": {"wrist_cam": None}}),
+        close=Mock(),
+    )
+
+    def parse_env_cfg(task, device, seed, num_envs):
+        calls["parse_env_cfg"] = dict(task=task, device=device, seed=seed, num_envs=num_envs)
+        fake_cfg.seed = seed
+        return fake_cfg
+
+    def make_init_pose_event(**kwargs):
+        calls["make_init_pose_event"] = kwargs
+        return {"randomize_init_pose": kwargs}
+
+    def create_env(cfg, **kwargs):
+        calls["create_env"] = dict(cfg=cfg, **kwargs)
+        return fake_env, cfg
+
+    def register_module(name, attrs):
+        mod = ModuleType(name)
+        for key, value in attrs.items():
+            setattr(mod, key, value)
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    register_module("isaaclab", {})
+    register_module(
+        "isaaclab.managers",
+        {"DatasetExportMode": SimpleNamespace(EXPORT_NONE="none"), "RecorderTermCfg": type("RecorderTermCfg", (), {})},
+    )
+    register_module(
+        "robolab.constants",
+        {
+            "DEFAULT_TASK_SUBFOLDERS": ["benchmark"],
+            "DEFAULT_OUTPUT_DIR": str(tmp_path),
+            "ENABLE_SUBTASK_PROGRESS_CHECKING": False,
+            "get_timestamp": lambda: "ts",
+            "set_output_dir": lambda path: calls.setdefault("output_dir", path),
+        },
+    )
+    register_module("robolab.core.environments.config", {"parse_env_cfg": parse_env_cfg})
+    register_module("robolab.core.environments.runtime", {"create_env": create_env})
+    register_module("robolab.core.events.reset_pose", {"make_init_pose_event": make_init_pose_event})
+    register_module("robolab.core.task.instruction", {"primary_instruction": lambda instr: ("default", instr["default"])})
+    register_module("robolab.core.world.world_state", {"clear_world_cache": Mock()})
+    register_module("robolab.registrations.droid.camera_presets", {"WRIST_LEFT_RIGHT": ["wrist_cam"]})
+    register_module(
+        "robolab.registrations.droid.auto_env_registrations_jointpos",
+        {"auto_register_droid_envs": lambda **kwargs: calls.setdefault("register", kwargs)},
+    )
+    return calls, fake_cfg
+
+
+@pytest.mark.parametrize(
+    "bad_params",
+    [
+        dict(seed=-1),
+        dict(seed=True),
+        dict(seed=1.5),
+        dict(init_pose_yaw_deg=-1.0),
+        dict(init_pose_yaw_deg=181.0),
+        dict(init_pose_yaw_deg=float("nan")),
+        dict(init_pose_yaw_deg=True),
+        dict(init_pose_objects="banana"),
+        dict(init_pose_objects=[""]),
+        dict(init_pose_objects=[123]),
+        dict(init_pose_workspace=[0.0, 1.0, 0.0]),
+        dict(init_pose_workspace=[1.0, 0.0, 0.0, 1.0]),
+        dict(init_pose_workspace=[0.0, 1.0, 1.0, 1.0]),
+        dict(init_pose_workspace=[0.0, float("nan"), 0.0, 1.0]),
+    ],
+)
+def test_load_task_validates_randomization_params(monkeypatch, tmp_path, bad_params):
+    calls, _ = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    svc = SimService()
+    resp = rpc(svc, "load_task", task="BananaThenRubiksCubeTask", **bad_params)
+    assert resp["ok"] is False and resp["error"]["code"] == "INVALID_REQUEST"
+    assert "create_env" not in calls
+
+
+def test_load_task_forwards_seed_and_init_pose_params(monkeypatch, tmp_path):
+    calls, fake_cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    svc = SimService()
+    resp = rpc(
+        svc,
+        "load_task",
+        task="BananaThenRubiksCubeTask",
+        output_dir=str(tmp_path),
+        seed=100,
+        init_pose_noise=0.1,
+        init_pose_yaw_deg=180,
+        init_pose_objects=["banana", "bowl"],
+        init_pose_workspace=[0.2, 0.8, -0.4, 0.4],
+    )
+    assert resp["ok"] is True
+    assert calls["parse_env_cfg"]["seed"] == 100
+    assert calls["create_env"]["seed"] == 100
+    assert fake_cfg.seed == 100
+    assert calls["make_init_pose_event"] == dict(
+        noise_m=0.1,
+        yaw_range_deg=180.0,
+        objects=["banana", "bowl"],
+        workspace=(0.2, 0.8, -0.4, 0.4),
+    )
+    meta = resp["data"]
+    assert meta["seed"] == 100
+    assert meta["init_pose_noise"] == 0.1
+    assert meta["init_pose_yaw_deg"] == 180.0
+    assert rpc(svc, "get_env_meta")["data"]["seed"] == 100
+
+    calls.clear()
+    resp_default = rpc(svc, "load_task", task="BananaInBowlTask", output_dir=str(tmp_path))
+    assert resp_default["ok"] is True
+    assert calls["parse_env_cfg"]["seed"] == 0
+    assert calls["create_env"]["seed"] == 0
+    assert calls["create_env"]["events"] is None
+    assert "make_init_pose_event" not in calls
+    assert resp_default["data"]["seed"] == 0
+    assert resp_default["data"]["init_pose_noise"] == 0.0
+    assert resp_default["data"]["init_pose_yaw_deg"] is None
+
+
+def test_reset_syncs_seed_and_reports_noise_scale(loaded):
+    svc = loaded
+    svc.cfg = SimpleNamespace(seed=100)
+    svc.env.cfg = svc.cfg
+    svc.seed = 100
+    svc.init_pose_noise = 0.1
+    term = SimpleNamespace(last_noise_scales={0: 0.75})
+    svc.env.event_manager.get_term_cfg.return_value = SimpleNamespace(func=term)
+    observed_seeds = []
+
+    def fake_reset(seed=None):
+        observed_seeds.append((svc.env.cfg.seed, seed))
+        return svc.env.reset.return_value
+
+    svc.env.reset.side_effect = fake_reset
+
+    bad = rpc(svc, "reset", run_idx=-1, seed=202)
+    assert bad["ok"] is False and bad["error"]["code"] == "INVALID_REQUEST"
+    assert svc.seed == 100 and svc.env.cfg.seed == 100
+
+    res = rpc(svc, "reset", run_idx=2, seed=101)
+    assert res["ok"] is True
+    assert observed_seeds == [(101, 101), (101, None)]
+    assert svc.env.cfg.seed == 101
+    assert res["data"]["seed"] == 101
+    assert res["data"]["init_pose_noise_scale"] == 0.75
+    assert rpc(svc, "get_env_meta")["data"]["seed"] == 101
+
+    svc.raw_obs = None
+    svc.init_pose_noise = 0.0
+    res_no_noise = rpc(svc, "reset", run_idx=3)
+    assert res_no_noise["ok"] is True
+    assert res_no_noise["data"]["seed"] == 101
+    assert res_no_noise["data"]["init_pose_noise_scale"] is None
+
+
+def test_get_scene_meshes_privilege_validation_and_cache(loaded, monkeypatch):
+    unpriv = SimService(privileged=False)
+    denied = rpc(unpriv, "get_scene_meshes", max_faces=-1)
+    assert denied["ok"] is False and denied["error"]["code"] == "PRIVILEGED_DISABLED"
+
+    priv_empty = SimService(privileged=True)
+    assert rpc(priv_empty, "get_scene_meshes")["error"]["code"] == "NO_TASK_LOADED"
+
+    svc = loaded
+    svc.privileged = True
+    for bad in (0, -10, True, 1.5, "4000"):
+        assert rpc(svc, "get_scene_meshes", max_faces=bad)["error"]["code"] == "INVALID_REQUEST"
+
+    sample = {
+        "banana": dict(
+            vertices=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32),
+            faces=np.array([[0, 1, 2]], dtype=np.int32),
+            com_local=np.array([0.1, 0.2, 0.3], dtype=np.float32),
+            is_fixture=False,
+        ),
+        "table": dict(
+            vertices=np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=np.float32),
+            faces=np.array([[0, 1, 2]], dtype=np.int32),
+            com_local=None,
+            is_fixture=True,
+        ),
+    }
+    build_mock = Mock(return_value=sample)
+    svc._build_scene_meshes = build_mock
+
+    first = rpc(svc, "get_scene_meshes")
+    second = rpc(svc, "get_scene_meshes", max_faces=4000)
+    third = rpc(svc, "get_scene_meshes", max_faces=2000)
+    assert first["ok"] and second["ok"] and third["ok"]
+    assert build_mock.call_count == 2
+
+    codec = MsgPackNumpy()
+    unpacked = codec.unpack(codec.pack(first["data"]))
+    assert set(unpacked["meshes"]) == {"banana", "table"}
+    assert unpacked["meshes"]["banana"]["vertices"].dtype == np.float32
+    assert unpacked["meshes"]["banana"]["faces"].dtype == np.int32
+    assert unpacked["meshes"]["banana"]["com_local"].shape == (3,)
+    assert unpacked["meshes"]["table"]["com_local"] is None
+    assert unpacked["meshes"]["table"]["is_fixture"] is True
+
+    monkeypatch.setitem(sys.modules, "robolab.core.world.world_state", SimpleNamespace(clear_world_cache=Mock()))
+    svc.close_task()
+    assert svc._mesh_cache == {}
+
+
+def test_mesh_triangulation_decimation_and_com_helpers():
+    # Mixed triangle, quad, pentagon, degenerate 2-gon, and out-of-range face
+    counts = [3, 4, 5, 2, 3]
+    indices = [0, 1, 2, 0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 0, 1, 99]
+    tris = sim_service._triangulate_faces(counts, indices, num_vertices=5)
+    assert tris.dtype == np.int32
+    assert tris.shape == (6, 3)
+    assert int(tris.min()) >= 0 and int(tris.max()) < 5
+
+    # Build a dense deterministic grid surface with 2 * 40 * 40 = 3200 triangles
+    nx, ny = 41, 41
+    xs = np.linspace(-0.15, 0.25, nx)
+    ys = np.linspace(-0.10, 0.30, ny)
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    gz = 0.05 * np.sin(10.0 * gx) * np.cos(10.0 * gy)
+    verts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1).astype(np.float32)
+    idx = np.arange(nx * ny, dtype=np.int32).reshape(nx, ny)
+    q0 = idx[:-1, :-1].ravel()
+    q1 = idx[1:, :-1].ravel()
+    q2 = idx[1:, 1:].ravel()
+    q3 = idx[:-1, 1:].ravel()
+    faces = np.concatenate([np.stack([q0, q1, q2], axis=1), np.stack([q0, q2, q3], axis=1)], axis=0)
+
+    v1, f1 = sim_service._decimate_mesh(verts, faces, max_faces=400)
+    v2, f2 = sim_service._decimate_mesh(verts, faces, max_faces=400)
+    assert v1.dtype == np.float32 and f1.dtype == np.int32
+    assert 0 < len(f1) <= 400
+    assert np.isfinite(v1).all()
+    assert int(f1.min()) >= 0 and int(f1.max()) < len(v1)
+    assert np.array_equal(v1, v2) and np.array_equal(f1, f2)
+    np.testing.assert_allclose(v1.min(axis=0), verts.min(axis=0), atol=1e-4)
+    np.testing.assert_allclose(v1.max(axis=0), verts.max(axis=0), atol=1e-4)
+
+    # Extreme tiny budget still produces valid bounded mesh
+    vt, ft = sim_service._decimate_mesh(verts, faces, max_faces=4)
+    assert 0 < len(ft) <= 4 and np.isfinite(vt).all()
+    assert int(ft.min()) >= 0 and int(ft.max()) < len(vt)
+
+    # COM extraction handles (N, 1, 3), (N, 3), missing, and NaN
+    body_3d = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[0.01, -0.02, 0.03]]], np.float32)))
+    np.testing.assert_allclose(sim_service._extract_com_local(body_3d), [0.01, -0.02, 0.03], atol=1e-6)
+    body_2d = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[0.1, 0.2, 0.3]], np.float32)))
+    np.testing.assert_allclose(sim_service._extract_com_local(body_2d), [0.1, 0.2, 0.3], atol=1e-6)
+    assert sim_service._extract_com_local(SimpleNamespace(data=SimpleNamespace())) is None
+    body_nan = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[np.nan, 0.0, 0.0]]], np.float32)))
+    assert sim_service._extract_com_local(body_nan) is None
