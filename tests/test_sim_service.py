@@ -141,6 +141,35 @@ def test_bad_actions_never_step(loaded, actions):
     loaded._advance.assert_not_called()
 
 
+@pytest.mark.parametrize("stop_on_terminate", [False, True])
+@pytest.mark.parametrize("timeout", [False, True], ids=["success", "timeout"])
+def test_frozen_episode_stops_counting_and_recording(loaded, stop_on_terminate, timeout):
+    svc = loaded
+    assert rpc(svc, "reset")["ok"]
+    actions = np.arange(40, dtype=np.float32).reshape(5, 8)
+    recorded = []
+
+    def advance(action):
+        assert not svc.env.all_terminated, "A frozen env cannot execute another episode action"
+        recorded.append(action)
+        svc.env.all_terminated = len(recorded) == 3
+        terminated = svc.env.all_terminated and not timeout
+        svc.env.termination_manager.terminated = [terminated]
+        return svc.raw_obs, terminated, svc.env.all_terminated and timeout
+
+    svc._advance.side_effect = advance
+    result = rpc(svc, "step_trajectory", actions=actions, stop_on_terminate=stop_on_terminate)["data"]
+    assert result["terminated"] is not timeout and result["truncated"] is timeout
+    assert result["steps_executed"] == result["total_steps"] == result["step_idx"] == 3
+    repeat = rpc(svc, "step_trajectory", actions=actions, stop_on_terminate=False)["data"]
+    assert repeat["steps_executed"] == 0 and repeat["total_steps"] == 3
+    np.testing.assert_array_equal(recorded, actions[:3])
+    for writer in svc.writers.values():
+        assert writer.write.call_count == len(recorded)
+    assert rpc(svc, "finalize_episode")["data"]["steps"] == len(recorded)
+    svc._export_episode.assert_not_called()
+
+
 def test_terminal_and_subtask_isolation(loaded):
     svc = loaded
     svc.privileged = True

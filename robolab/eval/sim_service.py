@@ -260,16 +260,14 @@ class SimService:
             raise RequestError("actions must be a finite float32 array of shape (H, 8), H > 0", "INVALID_ACTION_SHAPE")
         start = self.steps
         for action in actions:
-            if stop_on_terminate and (self.terminated or self.truncated):
+            if self.env.all_terminated or (stop_on_terminate and (self.terminated or self.truncated)):
                 break
-            was_frozen = self.env.all_terminated
             self.raw_obs, term, trunc = self._advance(action)
             self.steps += 1
-            if not was_frozen:
-                self._write_frames()
-                self.terminated |= term
-                self.truncated |= trunc
-                self.success |= bool(self.env.termination_manager.terminated[0])
+            self._write_frames()
+            self.terminated |= term
+            self.truncated |= trunc
+            self.success |= bool(self.env.termination_manager.terminated[0])
         return dict(
             self.get_state(include_images, include_privileged),
             steps_executed=self.steps - start,
