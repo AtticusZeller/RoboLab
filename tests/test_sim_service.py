@@ -92,6 +92,7 @@ def test_episode_and_exporter(loaded):
     svc = loaded
     meta = rpc(svc, "get_env_meta")["data"]
     assert "scene_usd_path" not in meta
+    assert meta["include_depth"] is False
     assert meta["action_spec"]["joint_names"] == [f"panda_joint{i}" for i in range(1, 8)]
     initial = rpc(svc, "reset", seed=13, run_idx=7)["data"]
     assert svc.env.reset.call_count == 2
@@ -489,3 +490,236 @@ def test_mesh_triangulation_decimation_and_com_helpers():
     assert sim_service._extract_com_local(SimpleNamespace(data=SimpleNamespace())) is None
     body_nan = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[np.nan, 0.0, 0.0]]], np.float32)))
     assert sim_service._extract_com_local(body_nan) is None
+
+
+def test_depth_flags_are_unprivileged_booleans(loaded):
+    assert {"include_depth", "include_camera_info"} <= sim_service.BOOL_FLAGS
+    assert not ({"include_depth", "include_camera_info"} & sim_service.PRIVILEGED_FLAGS)
+    for bad in (1, "true", None):
+        assert (
+            rpc(loaded, "load_task", task="BananaInBowlTask", include_depth=bad)["error"]["code"] == "INVALID_REQUEST"
+        )
+        assert rpc(loaded, "reset", include_depth=bad)["error"]["code"] == "INVALID_REQUEST"
+        assert rpc(loaded, "reset", include_camera_info=bad)["error"]["code"] == "INVALID_REQUEST"
+    assert rpc(loaded, "reset")["ok"]
+    actions = np.zeros((1, 8), np.float32)
+    for bad in (1, "true", None):
+        assert rpc(loaded, "get_state", include_depth=bad)["error"]["code"] == "INVALID_REQUEST"
+        assert rpc(loaded, "get_state", include_camera_info=bad)["error"]["code"] == "INVALID_REQUEST"
+        assert (
+            rpc(loaded, "step_trajectory", actions=actions, include_depth=bad)["error"]["code"] == "INVALID_REQUEST"
+        )
+        assert (
+            rpc(loaded, "step_trajectory", actions=actions, include_camera_info=bad)["error"]["code"]
+            == "INVALID_REQUEST"
+        )
+
+
+def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
+    calls, fake_cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    original_wrist_cam = SimpleNamespace(data_types=["rgb"])
+    fake_cfg.scene.wrist_cam = original_wrist_cam
+    fake_cfg.observations = SimpleNamespace(image_obs="initial")
+
+    class FakeLeftCam:
+        pass
+
+    class FakeRightCam:
+        pass
+
+    class FakeWristCam:
+        pass
+
+    def fake_with_depth(cam_cls):
+        return ("with_depth", cam_cls)
+
+    def fake_generate_image_obs(cams):
+        calls["generate_image_obs"] = list(cams)
+        return lambda: ("rebuilt_image_obs", list(cams))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.registrations.droid.camera_presets",
+        SimpleNamespace(
+            WRIST_LEFT_RIGHT=[FakeLeftCam, FakeRightCam, FakeWristCam],
+            LEFT_RIGHT=[FakeLeftCam, FakeRightCam],
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "robolab.robots.droid", SimpleNamespace(WristCameraCfg=FakeWristCam))
+    monkeypatch.setitem(sys.modules, "robolab.variations.camera", SimpleNamespace(with_depth=fake_with_depth))
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.core.observations.observation_utils",
+        SimpleNamespace(generate_image_obs_from_cameras=fake_generate_image_obs),
+    )
+
+    rgb_cams = ["over_shoulder_left_camera", "over_shoulder_right_camera", "wrist_cam"]
+    depth_terms = []
+    for cam in rgb_cams:
+        depth_terms.extend([cam, f"{cam}_depth", f"{cam}_pos", f"{cam}_quat", f"{cam}_K"])
+    orig_create_env = sys.modules["robolab.core.environments.runtime"].create_env
+
+    def create_env_with_terms(cfg, **kwargs):
+        env, out_cfg = orig_create_env(cfg, **kwargs)
+        env.observation_manager.active_terms["image_obs"] = (
+            list(depth_terms) if calls["register"].get("lazy_sensor_update") is False else list(rgb_cams)
+        )
+        return env, out_cfg
+
+    monkeypatch.setattr(sys.modules["robolab.core.environments.runtime"], "create_env", create_env_with_terms)
+
+    svc = SimService()
+    resp_default = rpc(svc, "load_task", task="BananaInBowlTask", output_dir=str(tmp_path))
+    assert resp_default["ok"] is True
+    assert resp_default["data"]["include_depth"] is False
+    assert resp_default["data"]["cameras"] == rgb_cams
+    assert calls["register"]["cameras"] == [FakeLeftCam, FakeRightCam, FakeWristCam]
+    assert "lazy_sensor_update" not in calls["register"]
+    assert "generate_image_obs" not in calls
+    assert original_wrist_cam.data_types == ["rgb"]
+
+    calls.clear()
+    resp_depth = rpc(svc, "load_task", task="BananaInBowlTask", output_dir=str(tmp_path), include_depth=True)
+    assert resp_depth["ok"] is True
+    assert svc.include_depth is True
+    assert resp_depth["data"]["include_depth"] is True
+    assert rpc(svc, "get_env_meta")["data"]["include_depth"] is True
+    assert resp_depth["data"]["cameras"] == rgb_cams
+    assert svc.cameras == rgb_cams
+    assert calls["register"]["cameras"] == [("with_depth", FakeLeftCam), ("with_depth", FakeRightCam), FakeWristCam]
+    assert calls["register"]["lazy_sensor_update"] is False
+    assert original_wrist_cam.data_types == ["rgb"]
+    assert fake_cfg.scene.wrist_cam is not original_wrist_cam
+    assert fake_cfg.scene.wrist_cam.data_types == ["rgb", "depth"]
+    assert calls["generate_image_obs"] == [
+        ("with_depth", FakeLeftCam),
+        ("with_depth", FakeRightCam),
+        ("with_depth", FakeWristCam),
+    ]
+    assert fake_cfg.observations.image_obs == ("rebuilt_image_obs", calls["generate_image_obs"])
+
+    calls.clear()
+    fake_cfg.observations.image_obs = "initial"
+    resp_no_wrist = rpc(
+        svc,
+        "load_task",
+        task="BananaInBowlTask",
+        camera_preset="LEFT_RIGHT",
+        output_dir=str(tmp_path),
+        include_depth=True,
+    )
+    assert resp_no_wrist["ok"] is True
+    assert calls["register"]["cameras"] == [("with_depth", FakeLeftCam), ("with_depth", FakeRightCam)]
+    assert calls["register"]["lazy_sensor_update"] is False
+    assert "generate_image_obs" not in calls
+
+    assert rpc(svc, "close_task")["ok"] is True
+    assert svc.include_depth is False
+
+
+def test_depth_not_enabled_error_has_no_side_effects(loaded):
+    svc = loaded
+    assert svc.include_depth is False
+    for flag in ("include_depth", "include_camera_info"):
+        resp = rpc(svc, "reset", **{flag: True})
+        assert resp["ok"] is False and resp["error"]["code"] == "DEPTH_NOT_ENABLED"
+    assert svc.env.reset.call_count == 0
+    assert svc.raw_obs is None
+
+    assert rpc(svc, "reset")["ok"] is True
+    actions = np.ones((2, 8), np.float32)
+    for flag in ("include_depth", "include_camera_info"):
+        assert rpc(svc, "get_state", **{flag: True})["error"]["code"] == "DEPTH_NOT_ENABLED"
+        assert rpc(svc, "step_trajectory", actions=actions, **{flag: True})["error"]["code"] == "DEPTH_NOT_ENABLED"
+    assert svc._advance.call_count == 0
+    assert svc.steps == 0
+
+
+def test_unprivileged_depth_and_camera_info_contract(loaded):
+    svc = loaded
+    svc.privileged = False
+    svc.include_depth = True
+    height, width = 2, 4
+    image_obs = {}
+    expected_depths = {}
+    expected_infos = {}
+    for idx, cam in enumerate(svc.cameras):
+        image_obs[cam] = np.full((1, height, width, 4), idx + 1, dtype=np.uint8)
+        depth_hw = np.full((height, width), 0.5 + 0.25 * idx, dtype=np.float32)
+        image_obs[f"{cam}_depth"] = depth_hw[None, :, :, None]
+        k_mat = np.array([[500.0 + idx, 0.0, 2.0], [0.0, 500.0 + idx, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        pos = np.array([0.1 * idx, -0.2, 0.7], dtype=np.float32)
+        quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        image_obs[f"{cam}_K"] = k_mat[None]
+        image_obs[f"{cam}_pos"] = pos[None]
+        image_obs[f"{cam}_quat"] = quat[None]
+        expected_depths[cam] = depth_hw
+        expected_infos[cam] = dict(K=k_mat, pos=pos, quat_wxyz=quat)
+
+    raw = dict(
+        proprio_obs={"arm_joint_pos": np.zeros((1, 7), np.float32)},
+        image_obs=image_obs,
+        object_state_obs={"secret": True},
+    )
+    svc.env.reset.return_value = raw, {}
+    svc._advance.return_value = raw, False, False
+
+    reset_resp = rpc(svc, "reset", include_images=True, include_depth=True, include_camera_info=True)
+    assert reset_resp["ok"] is True
+    reset_data = reset_resp["data"]
+    assert "privileged" not in reset_data
+    assert set(reset_data["obs"]) == {"proprio", "images", "depths", "camera_info"}
+    assert set(reset_data["obs"]["images"]) == set(svc.cameras)
+    assert set(reset_data["obs"]["depths"]) == set(svc.cameras)
+    assert set(reset_data["obs"]["camera_info"]) == set(svc.cameras)
+    assert set(svc.writers) == set(svc.cameras)
+
+    actions = np.ones((2, 8), np.float32)
+    step_resp = rpc(
+        svc,
+        "step_trajectory",
+        actions=actions,
+        include_images=False,
+        include_depth=True,
+        include_camera_info=True,
+    )
+    assert step_resp["ok"] is True
+    step_data = step_resp["data"]
+    assert "privileged" not in step_data
+    assert set(step_data["obs"]) == {"proprio", "depths", "camera_info"}
+    for cam in svc.cameras:
+        assert svc.writers[cam].write.call_count == 2
+        written_frame = svc.writers[cam].write.call_args.args[0]
+        assert written_frame.shape == (height, width, 3) and written_frame.dtype == np.uint8
+
+    state_resp = rpc(svc, "get_state", include_images=True, include_depth=True, include_camera_info=True)
+    assert state_resp["ok"] is True
+    assert "privileged" not in state_resp["data"]
+    codec = MsgPackNumpy()
+    roundtrip = codec.unpack(codec.pack(state_resp["data"]))
+    for cam in svc.cameras:
+        rgb = roundtrip["obs"]["images"][cam]
+        assert rgb.shape == (height, width, 3) and rgb.dtype == np.uint8
+        depth = roundtrip["obs"]["depths"][cam]
+        assert depth.shape == (height, width) and depth.dtype == np.float32
+        np.testing.assert_array_equal(depth, expected_depths[cam])
+        info = roundtrip["obs"]["camera_info"][cam]
+        assert set(info) == {"K", "pos", "quat_wxyz", "frame", "convention", "height", "width"}
+        assert info["K"].shape == (3, 3) and info["K"].dtype == np.float32
+        assert info["pos"].shape == (3,) and info["pos"].dtype == np.float32
+        assert info["quat_wxyz"].shape == (4,) and info["quat_wxyz"].dtype == np.float32
+        np.testing.assert_array_equal(info["K"], expected_infos[cam]["K"])
+        np.testing.assert_array_equal(info["pos"], expected_infos[cam]["pos"])
+        np.testing.assert_array_equal(info["quat_wxyz"], expected_infos[cam]["quat_wxyz"])
+        assert info["frame"] == "env-local"
+        assert info["convention"] == "opengl"
+        assert type(info["height"]) is int and info["height"] == height
+        assert type(info["width"]) is int and info["width"] == width
+
+    assert set(rpc(svc, "get_state", include_images=False, include_depth=True)["data"]["obs"]) == {"proprio", "depths"}
+    assert set(rpc(svc, "get_state", include_images=False, include_camera_info=True)["data"]["obs"]) == {
+        "proprio",
+        "camera_info",
+    }
+    assert set(rpc(svc, "get_state")["data"]["obs"]) == {"proprio", "images"}
+    svc._privileged.assert_not_called()
