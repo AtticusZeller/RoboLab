@@ -3,6 +3,7 @@
 
 """Single-controller robolab.sim.v1 service. Only the main loop owns the simulator."""
 
+import copy
 import inspect
 import logging
 import re
@@ -33,11 +34,14 @@ PRIVILEGED_OPS = {"get_scene_meshes"}
 PRIVILEGED_FLAGS = {"include_privileged", "include_geometry", "include_subtask"}
 BOOL_FLAGS = PRIVILEGED_FLAGS | {
     "include_images",
+    "include_depth",
+    "include_camera_info",
     "record",
     "save_per_camera_videos",
     "save_viewport_video",
     "stop_on_terminate",
 }
+CAMERA_AUX_SUFFIXES = ("_depth", "_pos", "_quat", "_K")
 ARM_JOINTS = [f"panda_joint{i}" for i in range(1, 8)]
 INIT_POSE_EVENT_NAME = "randomize_init_pose"
 DEFAULT_MAX_FACES = 4000
@@ -72,6 +76,10 @@ def error(request_id, code, message):
 
 def _array(value):
     return value.detach().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+
+
+def _rgb_cameras(terms):
+    return [name for name in terms if not name.endswith(CAMERA_AUX_SUFFIXES)]
 
 
 def _run_index(index):
@@ -255,6 +263,7 @@ class SimService:
         self.seed = 0
         self.init_pose_noise = 0.0
         self.init_pose_yaw_deg = None
+        self.include_depth = False
         self._mesh_cache = {}
         self.writers = {}
 
@@ -325,6 +334,7 @@ class SimService:
         init_pose_yaw_deg=None,
         init_pose_objects=None,
         init_pose_workspace=None,
+        include_depth=False,
     ):
         from isaaclab.managers import DatasetExportMode, RecorderTermCfg
 
@@ -382,8 +392,28 @@ class SimService:
         self.directory = self.root / task
         constants.set_output_dir(str(self.directory))
         constants.ENABLE_SUBTASK_PROGRESS_CHECKING = self.privileged
-        auto_register_droid_envs(task_dirs=task_dirs, task=task, cameras=cameras)
+        register_kwargs = {}
+        depth_cameras = None
+        has_wrist_cam = False
+        if include_depth:
+            from robolab.robots.droid import WristCameraCfg
+            from robolab.variations.camera import with_depth
+
+            has_wrist_cam = any(cam is WristCameraCfg for cam in cameras)
+            depth_cameras = [with_depth(cam) for cam in cameras]
+            cameras = [cam if cam is WristCameraCfg else depth_cam for cam, depth_cam in zip(cameras, depth_cameras)]
+            register_kwargs["lazy_sensor_update"] = False
+        auto_register_droid_envs(task_dirs=task_dirs, task=task, cameras=cameras, **register_kwargs)
         cfg = parse_env_cfg(task, device=self.device, seed=seed, num_envs=1)
+        if include_depth and has_wrist_cam:
+            from robolab.core.observations.observation_utils import generate_image_obs_from_cameras
+
+            wrist_cam = getattr(cfg.scene, "wrist_cam", None)
+            if wrist_cam is not None and "depth" not in wrist_cam.data_types:
+                wrist_cam = copy.deepcopy(wrist_cam)
+                wrist_cam.data_types = [*wrist_cam.data_types, "depth"]
+                cfg.scene.wrist_cam = wrist_cam
+            cfg.observations.image_obs = generate_image_obs_from_cameras(depth_cameras)()
         if not self.privileged:
             cfg.recorders.record_bbox = None
             cfg.recorders.record_subtask_completion = None
@@ -416,7 +446,8 @@ class SimService:
         self.record = record
         self.per_camera = save_per_camera_videos
         self.viewport = save_viewport_video
-        self.cameras = list(self.env.observation_manager.active_terms["image_obs"])
+        self.include_depth = include_depth
+        self.cameras = _rgb_cameras(self.env.observation_manager.active_terms["image_obs"])
         _, self.instruction = primary_instruction(self.cfg.instruction)
         return self.get_env_meta()
 
@@ -431,6 +462,7 @@ class SimService:
             seed=self.seed,
             init_pose_noise=self.init_pose_noise,
             init_pose_yaw_deg=self.init_pose_yaw_deg,
+            include_depth=self.include_depth,
             action_spec=dict(
                 mode="joint_position", dim=8, arm_dof=7, gripper_dim=1, gripper_threshold=0.5, joint_names=ARM_JOINTS
             ),
@@ -455,9 +487,18 @@ class SimService:
             return float(scales[0])
         return None
 
-    def reset(self, run_idx=0, seed=None, include_images=True, include_privileged=False):
+    def reset(
+        self,
+        run_idx=0,
+        seed=None,
+        include_images=True,
+        include_privileged=False,
+        include_depth=False,
+        include_camera_info=False,
+    ):
         if self.raw_obs is not None:
             raise RequestError("Finalize or close the active episode first")
+        self._require_depth(include_depth, include_camera_info)
         run_idx = _run_index(run_idx)
         if seed is not None:
             seed = _seed(seed)
@@ -491,7 +532,12 @@ class SimService:
         for name, path in self.video_paths.items():
             self.writers[name] = self._video_writer(path)
         return dict(
-            self.get_state(include_images, include_privileged),
+            self.get_state(
+                include_images=include_images,
+                include_privileged=include_privileged,
+                include_depth=include_depth,
+                include_camera_info=include_camera_info,
+            ),
             seed=self.seed,
             init_pose_noise_scale=self._init_pose_noise_scale(),
         )
@@ -502,8 +548,33 @@ class SimService:
 
         return VideoWriter(path, 15)
 
+    def _require_depth(self, include_depth, include_camera_info):
+        if (include_depth or include_camera_info) and not self.include_depth:
+            raise RequestError(
+                "Load the task with include_depth=True to request depth or camera info", "DEPTH_NOT_ENABLED"
+            )
+
     def _image(self, camera):
         return _array(self.raw_obs["image_obs"][camera][0])[..., :3]
+
+    def _depth(self, camera):
+        depth = np.asarray(_array(self.raw_obs["image_obs"][f"{camera}_depth"][0]), dtype=np.float32)
+        if depth.ndim == 3 and depth.shape[-1] == 1:
+            depth = depth[..., 0]
+        return np.ascontiguousarray(depth, dtype=np.float32)
+
+    def _camera_info(self, camera):
+        image_obs = self.raw_obs["image_obs"]
+        height, width = image_obs[camera][0].shape[:2]
+        return dict(
+            K=np.ascontiguousarray(_array(image_obs[f"{camera}_K"][0]), dtype=np.float32),
+            pos=np.ascontiguousarray(_array(image_obs[f"{camera}_pos"][0]), dtype=np.float32),
+            quat_wxyz=np.ascontiguousarray(_array(image_obs[f"{camera}_quat"][0]), dtype=np.float32),
+            frame="env-local",
+            convention="opengl",
+            height=int(height),
+            width=int(width),
+        )
 
     def _write_frames(self):
         for camera, writer in self.writers.items():
@@ -521,7 +592,16 @@ class SimService:
         obs, _, term, trunc, _ = self.env.step(torch.as_tensor(action[None], device=self.env.device))
         return obs, bool(term[0]), bool(trunc[0])
 
-    def step_trajectory(self, actions, stop_on_terminate=True, include_images=False, include_privileged=False):
+    def step_trajectory(
+        self,
+        actions,
+        stop_on_terminate=True,
+        include_images=False,
+        include_privileged=False,
+        include_depth=False,
+        include_camera_info=False,
+    ):
+        self._require_depth(include_depth, include_camera_info)
         if not (
             isinstance(actions, np.ndarray)
             and actions.dtype == np.float32
@@ -542,7 +622,12 @@ class SimService:
             self.truncated |= trunc
             self.success |= bool(self.env.termination_manager.terminated[0])
         return dict(
-            self.get_state(include_images, include_privileged),
+            self.get_state(
+                include_images=include_images,
+                include_privileged=include_privileged,
+                include_depth=include_depth,
+                include_camera_info=include_camera_info,
+            ),
             steps_executed=self.steps - start,
             total_steps=self.steps,
             termination_reason="success"
@@ -554,10 +639,23 @@ class SimService:
             else None,
         )
 
-    def get_state(self, include_images=True, include_privileged=False, include_geometry=False, include_subtask=False):
+    def get_state(
+        self,
+        include_images=True,
+        include_privileged=False,
+        include_geometry=False,
+        include_subtask=False,
+        include_depth=False,
+        include_camera_info=False,
+    ):
+        self._require_depth(include_depth, include_camera_info)
         obs = {"proprio": {key: _array(value[0]) for key, value in self.raw_obs["proprio_obs"].items()}}
         if include_images:
             obs["images"] = {camera: self._image(camera) for camera in self.cameras}
+        if include_depth:
+            obs["depths"] = {camera: self._depth(camera) for camera in self.cameras}
+        if include_camera_info:
+            obs["camera_info"] = {camera: self._camera_info(camera) for camera in self.cameras}
         data = dict(
             obs=obs, step_idx=self.steps, terminated=self.terminated, truncated=self.truncated, success=self.success
         )
@@ -764,6 +862,7 @@ class SimService:
                 self.seed = 0
                 self.init_pose_noise = 0.0
                 self.init_pose_yaw_deg = None
+                self.include_depth = False
                 self._mesh_cache.clear()
         return {}
 
