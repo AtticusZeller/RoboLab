@@ -204,8 +204,8 @@ def run_evaluation(
     from robolab.core.utils.adaptive_sampling import count_task_episodes
     from robolab.core.utils.print_utils import print_experiment_summary
     from robolab.eval.episode import run_episode
-    from robolab.eval.summarize import summarize_run
     from robolab.eval.run_utils import is_evaluation_complete, is_run_complete
+    from robolab.eval.summarize import summarize_run
 
     requested_fields = args.instruction_type
     instruction_label = "all" if requested_fields is None else "+".join(requested_fields)

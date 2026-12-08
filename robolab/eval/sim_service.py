@@ -3,7 +3,6 @@
 
 """Single-controller robolab.sim.v1 service. Only the main loop owns the simulator."""
 
-import copy
 import inspect
 import logging
 import re
@@ -16,6 +15,7 @@ import numpy as np
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
+from robolab.eval.adapters import get_robot_adapter
 from robolab.eval.websocket_transport import MsgPackNumpy
 
 LOG = logging.getLogger(__name__)
@@ -42,8 +42,6 @@ BOOL_FLAGS = PRIVILEGED_FLAGS | {
     "stop_on_terminate",
 }
 CAMERA_AUX_SUFFIXES = ("_depth", "_pos", "_quat", "_K")
-CAMERA_CONVENTIONS = frozenset({"opengl", "ros", "world"})
-ARM_JOINTS = [f"panda_joint{i}" for i in range(1, 8)]
 INIT_POSE_EVENT_NAME = "randomize_init_pose"
 DEFAULT_MAX_FACES = 4000
 BOX_FACES = np.array(
@@ -257,9 +255,10 @@ def _extract_com_local(body):
 
 
 class SimService:
-    def __init__(self, device="cuda:0", privileged=False):
+    def __init__(self, device="cuda:0", privileged=False, robot="droid"):
         self.device = device
         self.privileged = privileged
+        self.adapter = get_robot_adapter(robot)
         self.task = self.env = self.raw_obs = self.cfg = self.gt = None
         self.seed = 0
         self.init_pose_noise = 0.0
@@ -269,15 +268,16 @@ class SimService:
         self.writers = {}
 
     def handshake(self):
+        spec = self.adapter.action_spec()
         return dict(
             protocol_version="robolab.sim.v1",
             server="robolab-sim-service",
             privileged=self.privileged,
-            robot="droid",
-            action_space="joint_position",
-            action_dim=8,
-            control_hz=15.0,
-            step_dt=1 / 15,
+            robot=self.adapter.name,
+            action_space=spec["mode"],
+            action_dim=spec["dim"],
+            control_hz=self.adapter.control_hz,
+            step_dt=self.adapter.step_dt,
             loaded_task=self.task,
         )
 
@@ -324,7 +324,7 @@ class SimService:
     def load_task(
         self,
         task,
-        camera_preset="WRIST_LEFT_RIGHT",
+        camera_preset=None,
         output_dir=None,
         task_dirs=None,
         init_pose_noise=0.0,
@@ -344,17 +344,14 @@ class SimService:
         from robolab.core.environments.runtime import create_env
         from robolab.core.events.reset_pose import make_init_pose_event
         from robolab.core.task.instruction import primary_instruction
-        from robolab.registrations.droid import camera_presets
-        from robolab.registrations.droid.auto_env_registrations_jointpos import auto_register_droid_envs
 
         if not isinstance(task, str) or not task.isidentifier():
             raise RequestError("task must be a registered task class name")
-        if (
-            not isinstance(camera_preset, str)
-            or not camera_preset.isupper()
-            or not isinstance(cameras := getattr(camera_presets, camera_preset, None), list)
-        ):
-            raise RequestError("Unknown DROID camera preset")
+        preset_name = self.adapter.default_camera_preset if camera_preset is None else camera_preset
+        try:
+            cameras = self.adapter.resolve_camera_preset(preset_name)
+        except (KeyError, ValueError) as exc:
+            raise RequestError(str(exc)) from exc
         if task_dirs is None:
             task_dirs = constants.DEFAULT_TASK_SUBFOLDERS
         if not isinstance(task_dirs, list) or not all(
@@ -393,39 +390,15 @@ class SimService:
         self.directory = self.root / task
         constants.set_output_dir(str(self.directory))
         constants.ENABLE_SUBTASK_PROGRESS_CHECKING = self.privileged
-        register_kwargs = {}
-        depth_cameras = None
-        robot_mounted_cameras = []
-        if include_depth:
-            from robolab.variations.camera import (
-                is_robot_mounted_camera_cfg,
-                robot_mounted_camera_names,
-                with_depth,
-            )
-
-            depth_cameras = [with_depth(cam) for cam in cameras]
-            robot_mounted_cameras = list(
-                dict.fromkeys(
-                    name
-                    for cam in cameras
-                    if is_robot_mounted_camera_cfg(cam)
-                    for name in robot_mounted_camera_names(cam)
-                )
-            )
-            cameras = depth_cameras
-            register_kwargs["lazy_sensor_update"] = False
-        auto_register_droid_envs(task_dirs=task_dirs, task=task, cameras=cameras, **register_kwargs)
+        registered_cameras = self.adapter.register_envs(
+            task_dirs=task_dirs,
+            task=task,
+            cameras=cameras,
+            include_depth=include_depth,
+        )
         cfg = parse_env_cfg(task, device=self.device, seed=seed, num_envs=1)
-        if include_depth and robot_mounted_cameras:
-            from robolab.core.observations.observation_utils import generate_image_obs_from_cameras
-
-            for cam_name in robot_mounted_cameras:
-                sensor_cfg = getattr(cfg.scene, cam_name, None)
-                if sensor_cfg is not None and "depth" not in sensor_cfg.data_types:
-                    sensor_cfg = copy.deepcopy(sensor_cfg)
-                    sensor_cfg.data_types = [*sensor_cfg.data_types, "depth"]
-                    setattr(cfg.scene, cam_name, sensor_cfg)
-            cfg.observations.image_obs = generate_image_obs_from_cameras(depth_cameras)()
+        if include_depth:
+            self.adapter.enable_robot_mounted_camera_depth(cfg, registered_cameras)
         if not self.privileged:
             cfg.recorders.record_bbox = None
             cfg.recorders.record_subtask_completion = None
@@ -475,9 +448,7 @@ class SimService:
             init_pose_noise=self.init_pose_noise,
             init_pose_yaw_deg=self.init_pose_yaw_deg,
             include_depth=self.include_depth,
-            action_spec=dict(
-                mode="joint_position", dim=8, arm_dof=7, gripper_dim=1, gripper_threshold=0.5, joint_names=ARM_JOINTS
-            ),
+            action_spec=self.adapter.action_spec(),
         )
         if self.privileged:
             meta["scene_usd_path"] = str(self.cfg.scene.scene.spawn.usd_path)
@@ -554,11 +525,10 @@ class SimService:
             init_pose_noise_scale=self._init_pose_noise_scale(),
         )
 
-    @staticmethod
-    def _video_writer(path):
+    def _video_writer(self, path):
         from robolab.core.utils.video_utils import VideoWriter
 
-        return VideoWriter(path, 15)
+        return VideoWriter(path, int(round(self.adapter.control_hz)))
 
     def _require_depth(self, include_depth, include_camera_info):
         if (include_depth or include_camera_info) and not self.include_depth:
@@ -575,27 +545,6 @@ class SimService:
             depth = depth[..., 0]
         return np.ascontiguousarray(depth, dtype=np.float32)
 
-    def _camera_sensor_cfg(self, camera):
-        scene_cfg = getattr(self.cfg, "scene", None)
-        sensor_cfg = getattr(scene_cfg, camera, None) if scene_cfg is not None else None
-        if sensor_cfg is not None:
-            return sensor_cfg
-        scene = getattr(self.env, "scene", None)
-        sensors = getattr(scene, "sensors", None)
-        if isinstance(sensors, dict) and camera in sensors:
-            return getattr(sensors[camera], "cfg", None)
-        return None
-
-    def _camera_convention(self, camera):
-        sensor_cfg = self._camera_sensor_cfg(camera)
-        offset = getattr(sensor_cfg, "offset", None) if sensor_cfg is not None else None
-        convention = getattr(offset, "convention", None) if offset is not None else None
-        if convention is None:
-            return "opengl"
-        if not isinstance(convention, str) or convention not in CAMERA_CONVENTIONS:
-            raise ValueError(f"Unsupported camera offset convention for {camera}: {convention!r}")
-        return convention
-
     def _camera_info(self, camera):
         image_obs = self.raw_obs["image_obs"]
         height, width = image_obs[camera][0].shape[:2]
@@ -604,7 +553,7 @@ class SimService:
             pos=np.ascontiguousarray(_array(image_obs[f"{camera}_pos"][0]), dtype=np.float32),
             quat_wxyz=np.ascontiguousarray(_array(image_obs[f"{camera}_quat"][0]), dtype=np.float32),
             frame="env-local",
-            convention=self._camera_convention(camera),
+            convention=self.adapter.camera_convention(self.cfg, self.env, camera),
             height=int(height),
             width=int(width),
         )
@@ -635,15 +584,19 @@ class SimService:
         include_camera_info=False,
     ):
         self._require_depth(include_depth, include_camera_info)
+        action_dim = int(self.adapter.action_spec()["dim"])
         if not (
             isinstance(actions, np.ndarray)
             and actions.dtype == np.float32
             and actions.ndim == 2
-            and actions.shape[1] == 8
+            and actions.shape[1] == action_dim
             and len(actions)
             and np.isfinite(actions).all()
         ):
-            raise RequestError("actions must be a finite float32 array of shape (H, 8), H > 0", "INVALID_ACTION_SHAPE")
+            raise RequestError(
+                f"actions must be a finite float32 array of shape (H, {action_dim}), H > 0",
+                "INVALID_ACTION_SHAPE",
+            )
         start = self.steps
         for action in actions:
             if self.env.all_terminated or (stop_on_terminate and (self.terminated or self.truncated)):
