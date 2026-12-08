@@ -42,6 +42,7 @@ BOOL_FLAGS = PRIVILEGED_FLAGS | {
     "stop_on_terminate",
 }
 CAMERA_AUX_SUFFIXES = ("_depth", "_pos", "_quat", "_K")
+CAMERA_CONVENTIONS = frozenset({"opengl", "ros", "world"})
 ARM_JOINTS = [f"panda_joint{i}" for i in range(1, 8)]
 INIT_POSE_EVENT_NAME = "randomize_init_pose"
 DEFAULT_MAX_FACES = 4000
@@ -394,25 +395,36 @@ class SimService:
         constants.ENABLE_SUBTASK_PROGRESS_CHECKING = self.privileged
         register_kwargs = {}
         depth_cameras = None
-        has_wrist_cam = False
+        robot_mounted_cameras = []
         if include_depth:
-            from robolab.robots.droid import WristCameraCfg
-            from robolab.variations.camera import with_depth
+            from robolab.variations.camera import (
+                is_robot_mounted_camera_cfg,
+                robot_mounted_camera_names,
+                with_depth,
+            )
 
-            has_wrist_cam = any(cam is WristCameraCfg for cam in cameras)
             depth_cameras = [with_depth(cam) for cam in cameras]
-            cameras = [cam if cam is WristCameraCfg else depth_cam for cam, depth_cam in zip(cameras, depth_cameras)]
+            robot_mounted_cameras = list(
+                dict.fromkeys(
+                    name
+                    for cam in cameras
+                    if is_robot_mounted_camera_cfg(cam)
+                    for name in robot_mounted_camera_names(cam)
+                )
+            )
+            cameras = depth_cameras
             register_kwargs["lazy_sensor_update"] = False
         auto_register_droid_envs(task_dirs=task_dirs, task=task, cameras=cameras, **register_kwargs)
         cfg = parse_env_cfg(task, device=self.device, seed=seed, num_envs=1)
-        if include_depth and has_wrist_cam:
+        if include_depth and robot_mounted_cameras:
             from robolab.core.observations.observation_utils import generate_image_obs_from_cameras
 
-            wrist_cam = getattr(cfg.scene, "wrist_cam", None)
-            if wrist_cam is not None and "depth" not in wrist_cam.data_types:
-                wrist_cam = copy.deepcopy(wrist_cam)
-                wrist_cam.data_types = [*wrist_cam.data_types, "depth"]
-                cfg.scene.wrist_cam = wrist_cam
+            for cam_name in robot_mounted_cameras:
+                sensor_cfg = getattr(cfg.scene, cam_name, None)
+                if sensor_cfg is not None and "depth" not in sensor_cfg.data_types:
+                    sensor_cfg = copy.deepcopy(sensor_cfg)
+                    sensor_cfg.data_types = [*sensor_cfg.data_types, "depth"]
+                    setattr(cfg.scene, cam_name, sensor_cfg)
             cfg.observations.image_obs = generate_image_obs_from_cameras(depth_cameras)()
         if not self.privileged:
             cfg.recorders.record_bbox = None
@@ -563,6 +575,27 @@ class SimService:
             depth = depth[..., 0]
         return np.ascontiguousarray(depth, dtype=np.float32)
 
+    def _camera_sensor_cfg(self, camera):
+        scene_cfg = getattr(self.cfg, "scene", None)
+        sensor_cfg = getattr(scene_cfg, camera, None) if scene_cfg is not None else None
+        if sensor_cfg is not None:
+            return sensor_cfg
+        scene = getattr(self.env, "scene", None)
+        sensors = getattr(scene, "sensors", None)
+        if isinstance(sensors, dict) and camera in sensors:
+            return getattr(sensors[camera], "cfg", None)
+        return None
+
+    def _camera_convention(self, camera):
+        sensor_cfg = self._camera_sensor_cfg(camera)
+        offset = getattr(sensor_cfg, "offset", None) if sensor_cfg is not None else None
+        convention = getattr(offset, "convention", None) if offset is not None else None
+        if convention is None:
+            return "opengl"
+        if not isinstance(convention, str) or convention not in CAMERA_CONVENTIONS:
+            raise ValueError(f"Unsupported camera offset convention for {camera}: {convention!r}")
+        return convention
+
     def _camera_info(self, camera):
         image_obs = self.raw_obs["image_obs"]
         height, width = image_obs[camera][0].shape[:2]
@@ -571,7 +604,7 @@ class SimService:
             pos=np.ascontiguousarray(_array(image_obs[f"{camera}_pos"][0]), dtype=np.float32),
             quat_wxyz=np.ascontiguousarray(_array(image_obs[f"{camera}_quat"][0]), dtype=np.float32),
             frame="env-local",
-            convention="opengl",
+            convention=self._camera_convention(camera),
             height=int(height),
             width=int(width),
         )

@@ -27,11 +27,10 @@ def auto_register_droid_rel_ik_envs(task_dirs=DEFAULT_TASK_SUBFOLDERS, task=None
         DroidCfg,
         DroidRelIKActionCfg,
         ProprioceptionObservationCfg,
-        WristCameraCfg,
         contact_gripper,
     )
     from robolab.variations.backgrounds import HomeOfficeBackgroundCfg
-    from robolab.variations.camera import EgocentricMirroredCameraCfg
+    from robolab.variations.camera import EgocentricMirroredCameraCfg, is_robot_mounted_camera_cfg
     from robolab.variations.lighting import SphereLightCfg
 
     if cameras is None:
@@ -45,10 +44,7 @@ def auto_register_droid_rel_ik_envs(task_dirs=DEFAULT_TASK_SUBFOLDERS, task=None
         "proprio_obs": ProprioceptionObservationCfg(),
         "viewport_cam": ViewportCameraCfg()})
 
-    # WristCameraCfg is robot-mounted (wrist_cam is already attached via DroidCfg).
-    # Including it as a scene mixin puts wrist_cam before robot in dataclass field
-    # order, causing the camera to spawn before its parent prim exists.
-    scene_cameras = [c for c in cameras if c is not WristCameraCfg]
+    scene_cameras = [c for c in cameras if not is_robot_mounted_camera_cfg(c)]
 
     lighting_cfg = SphereLightCfg
     if lighting_selection is not None:
