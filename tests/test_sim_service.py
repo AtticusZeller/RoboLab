@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -515,23 +516,128 @@ def test_depth_flags_are_unprivileged_booleans(loaded):
         )
 
 
+def _import_real_camera_variation_module(monkeypatch):
+    class FakeOffsetCfg:
+        def __init__(self, pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="ros"):
+            self.pos = pos
+            self.rot = rot
+            self.convention = convention
+
+    class FakeCameraCfg:
+        OffsetCfg = FakeOffsetCfg
+
+        def __init__(self, prim_path="", height=720, width=1280, data_types=None, spawn=None, offset=None):
+            self.prim_path = prim_path
+            self.height = height
+            self.width = width
+            self.data_types = list(data_types) if data_types is not None else ["rgb"]
+            self.spawn = spawn
+            self.offset = offset
+
+    class FakeTiledCameraCfg(FakeCameraCfg):
+        pass
+
+    sim_mod = ModuleType("isaaclab.sim")
+    sim_mod.PinholeCameraCfg = lambda **kwargs: SimpleNamespace(**kwargs)
+    sensors_mod = ModuleType("isaaclab.sensors")
+    sensors_mod.CameraCfg = FakeCameraCfg
+    sensors_mod.TiledCameraCfg = FakeTiledCameraCfg
+    utils_mod = ModuleType("isaaclab.utils")
+    utils_mod.configclass = lambda cls: cls
+    isaaclab_mod = ModuleType("isaaclab")
+    isaaclab_mod.sim = sim_mod
+    isaaclab_mod.sensors = sensors_mod
+    isaaclab_mod.utils = utils_mod
+
+    monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
+    monkeypatch.setitem(sys.modules, "isaaclab.sim", sim_mod)
+    monkeypatch.setitem(sys.modules, "isaaclab.sensors", sensors_mod)
+    monkeypatch.setitem(sys.modules, "isaaclab.utils", utils_mod)
+    monkeypatch.delitem(sys.modules, "robolab.variations.camera", raising=False)
+    camera_mod = importlib.import_module("robolab.variations.camera")
+    return camera_mod, FakeCameraCfg, FakeTiledCameraCfg
+
+
+def test_robot_mounted_camera_cfg_detection_and_with_depth(monkeypatch):
+    camera_mod, FakeCameraCfg, FakeTiledCameraCfg = _import_real_camera_variation_module(monkeypatch)
+
+    class DroidStyleWristCamCfg:
+        wrist_cam = FakeTiledCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot/Gripper/Robotiq_2F_85/base_link/wrist_cam",
+            data_types=["rgb"],
+            offset=FakeTiledCameraCfg.OffsetCfg(convention="opengl"),
+        )
+
+    class KinovaStyleWristCamCfg:
+        wrist_cam = FakeTiledCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot/bracelet_link/wrist_cam",
+            data_types=["rgb"],
+            offset=FakeTiledCameraCfg.OffsetCfg(convention="world"),
+        )
+
+    class CustomHandCamCfg:
+        hand_cam = FakeCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot/flange/hand_cam",
+            data_types=["rgb"],
+            offset=FakeCameraCfg.OffsetCfg(convention="ros"),
+        )
+
+    class DualHandCamCfg:
+        left_hand_cam = FakeTiledCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot/left_flange/left_hand_cam",
+            data_types=["rgb"],
+        )
+        right_hand_cam = FakeTiledCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot/right_flange/right_hand_cam",
+            data_types=["rgb"],
+        )
+
+    class StandLookalikeCamCfg:
+        stand_cam = FakeTiledCameraCfg(
+            prim_path="{ENV_REGEX_NS}/robot_stand/stand_cam",
+            data_types=["rgb"],
+        )
+
+    for scene_cls in (
+        camera_mod.OverShoulderLeftCameraCfg,
+        camera_mod.OverShoulderRightCameraCfg,
+        camera_mod.HeadCameraCfg,
+        StandLookalikeCamCfg,
+    ):
+        assert camera_mod.is_robot_mounted_camera_cfg(scene_cls) is False
+        assert camera_mod.robot_mounted_camera_names(scene_cls) == []
+        wrapped = camera_mod.with_depth(scene_cls)
+        assert camera_mod.is_robot_mounted_camera_cfg(wrapped) is False
+
+    for mounted_cls, expected_names in (
+        (DroidStyleWristCamCfg, ["wrist_cam"]),
+        (KinovaStyleWristCamCfg, ["wrist_cam"]),
+        (CustomHandCamCfg, ["hand_cam"]),
+        (DualHandCamCfg, ["left_hand_cam", "right_hand_cam"]),
+    ):
+        assert camera_mod.is_robot_mounted_camera_cfg(mounted_cls) is True
+        assert camera_mod.robot_mounted_camera_names(mounted_cls) == expected_names
+        wrapped = camera_mod.with_depth(mounted_cls)
+        assert camera_mod.is_robot_mounted_camera_cfg(wrapped) is True
+        assert camera_mod.robot_mounted_camera_names(wrapped) == expected_names
+        for attr in expected_names:
+            assert getattr(mounted_cls(), attr).data_types == ["rgb"]
+            assert getattr(wrapped(), attr).data_types == ["rgb", "depth"]
+
+
 def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
     calls, fake_cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
-    original_wrist_cam = SimpleNamespace(data_types=["rgb"])
+    camera_mod, _, FakeTiledCameraCfg = _import_real_camera_variation_module(monkeypatch)
+    original_wrist_cam = FakeTiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/robot/Gripper/Robotiq_2F_85/base_link/wrist_cam",
+        data_types=["rgb"],
+        offset=FakeTiledCameraCfg.OffsetCfg(convention="opengl"),
+    )
     fake_cfg.scene.wrist_cam = original_wrist_cam
     fake_cfg.observations = SimpleNamespace(image_obs="initial")
 
-    class FakeLeftCam:
-        pass
-
-    class FakeRightCam:
-        pass
-
     class FakeWristCam:
-        pass
-
-    def fake_with_depth(cam_cls):
-        return ("with_depth", cam_cls)
+        wrist_cam = original_wrist_cam
 
     def fake_generate_image_obs(cams):
         calls["generate_image_obs"] = list(cams)
@@ -541,12 +647,17 @@ def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
         sys.modules,
         "robolab.registrations.droid.camera_presets",
         SimpleNamespace(
-            WRIST_LEFT_RIGHT=[FakeLeftCam, FakeRightCam, FakeWristCam],
-            LEFT_RIGHT=[FakeLeftCam, FakeRightCam],
+            WRIST_LEFT_RIGHT=[
+                camera_mod.OverShoulderLeftCameraCfg,
+                camera_mod.OverShoulderRightCameraCfg,
+                FakeWristCam,
+            ],
+            LEFT_RIGHT=[
+                camera_mod.OverShoulderLeftCameraCfg,
+                camera_mod.OverShoulderRightCameraCfg,
+            ],
         ),
     )
-    monkeypatch.setitem(sys.modules, "robolab.robots.droid", SimpleNamespace(WristCameraCfg=FakeWristCam))
-    monkeypatch.setitem(sys.modules, "robolab.variations.camera", SimpleNamespace(with_depth=fake_with_depth))
     monkeypatch.setitem(
         sys.modules,
         "robolab.core.observations.observation_utils",
@@ -573,7 +684,11 @@ def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
     assert resp_default["ok"] is True
     assert resp_default["data"]["include_depth"] is False
     assert resp_default["data"]["cameras"] == rgb_cams
-    assert calls["register"]["cameras"] == [FakeLeftCam, FakeRightCam, FakeWristCam]
+    assert calls["register"]["cameras"] == [
+        camera_mod.OverShoulderLeftCameraCfg,
+        camera_mod.OverShoulderRightCameraCfg,
+        FakeWristCam,
+    ]
     assert "lazy_sensor_update" not in calls["register"]
     assert "generate_image_obs" not in calls
     assert original_wrist_cam.data_types == ["rgb"]
@@ -586,17 +701,23 @@ def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
     assert rpc(svc, "get_env_meta")["data"]["include_depth"] is True
     assert resp_depth["data"]["cameras"] == rgb_cams
     assert svc.cameras == rgb_cams
-    assert calls["register"]["cameras"] == [("with_depth", FakeLeftCam), ("with_depth", FakeRightCam), FakeWristCam]
+    registered_cams = calls["register"]["cameras"]
+    assert [c.__name__ for c in registered_cams] == [
+        "OverShoulderLeftCameraCfgWithDepth",
+        "OverShoulderRightCameraCfgWithDepth",
+        "FakeWristCamWithDepth",
+    ]
+    scene_filtered = [c for c in registered_cams if not camera_mod.is_robot_mounted_camera_cfg(c)]
+    assert [c.__name__ for c in scene_filtered] == [
+        "OverShoulderLeftCameraCfgWithDepth",
+        "OverShoulderRightCameraCfgWithDepth",
+    ]
     assert calls["register"]["lazy_sensor_update"] is False
     assert original_wrist_cam.data_types == ["rgb"]
     assert fake_cfg.scene.wrist_cam is not original_wrist_cam
     assert fake_cfg.scene.wrist_cam.data_types == ["rgb", "depth"]
-    assert calls["generate_image_obs"] == [
-        ("with_depth", FakeLeftCam),
-        ("with_depth", FakeRightCam),
-        ("with_depth", FakeWristCam),
-    ]
-    assert fake_cfg.observations.image_obs == ("rebuilt_image_obs", calls["generate_image_obs"])
+    assert calls["generate_image_obs"] == registered_cams
+    assert fake_cfg.observations.image_obs == ("rebuilt_image_obs", registered_cams)
 
     calls.clear()
     fake_cfg.observations.image_obs = "initial"
@@ -609,12 +730,144 @@ def test_load_task_include_depth_cameras_and_filter(monkeypatch, tmp_path):
         include_depth=True,
     )
     assert resp_no_wrist["ok"] is True
-    assert calls["register"]["cameras"] == [("with_depth", FakeLeftCam), ("with_depth", FakeRightCam)]
+    assert [c.__name__ for c in calls["register"]["cameras"]] == [
+        "OverShoulderLeftCameraCfgWithDepth",
+        "OverShoulderRightCameraCfgWithDepth",
+    ]
     assert calls["register"]["lazy_sensor_update"] is False
     assert "generate_image_obs" not in calls
 
     assert rpc(svc, "close_task")["ok"] is True
     assert svc.include_depth is False
+
+
+def test_load_task_include_depth_non_droid_robot_mounted_cameras(monkeypatch, tmp_path):
+    calls, fake_cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    camera_mod, FakeCameraCfg, FakeTiledCameraCfg = _import_real_camera_variation_module(monkeypatch)
+    original_kinova_cam = FakeTiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/robot/bracelet_link/wrist_cam",
+        data_types=["rgb"],
+        offset=FakeTiledCameraCfg.OffsetCfg(convention="world"),
+    )
+    original_hand_cam = FakeCameraCfg(
+        prim_path="{ENV_REGEX_NS}/robot/flange/hand_cam",
+        data_types=["rgb"],
+        offset=FakeCameraCfg.OffsetCfg(convention="ros"),
+    )
+    fake_cfg.scene.wrist_cam = original_kinova_cam
+    fake_cfg.scene.hand_cam = original_hand_cam
+    fake_cfg.observations = SimpleNamespace(image_obs="initial")
+
+    class KinovaWristCameraCfg:
+        wrist_cam = original_kinova_cam
+
+    class CustomHandCameraCfg:
+        hand_cam = original_hand_cam
+
+    def fake_generate_image_obs(cams):
+        calls["generate_image_obs"] = list(cams)
+        return lambda: ("rebuilt_image_obs", list(cams))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.registrations.droid.camera_presets",
+        SimpleNamespace(
+            KINOVA_CUSTOM=[camera_mod.OverShoulderLeftCameraCfg, KinovaWristCameraCfg, CustomHandCameraCfg]
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.core.observations.observation_utils",
+        SimpleNamespace(generate_image_obs_from_cameras=fake_generate_image_obs),
+    )
+
+    rgb_cams = ["over_shoulder_left_camera", "wrist_cam", "hand_cam"]
+    depth_terms = []
+    for cam in rgb_cams:
+        depth_terms.extend([cam, f"{cam}_depth", f"{cam}_pos", f"{cam}_quat", f"{cam}_K"])
+    orig_create_env = sys.modules["robolab.core.environments.runtime"].create_env
+
+    def create_env_with_terms(cfg, **kwargs):
+        env, out_cfg = orig_create_env(cfg, **kwargs)
+        env.observation_manager.active_terms["image_obs"] = list(depth_terms)
+        return env, out_cfg
+
+    monkeypatch.setattr(sys.modules["robolab.core.environments.runtime"], "create_env", create_env_with_terms)
+
+    svc = SimService()
+    resp = rpc(
+        svc,
+        "load_task",
+        task="BananaInBowlTask",
+        camera_preset="KINOVA_CUSTOM",
+        output_dir=str(tmp_path),
+        include_depth=True,
+    )
+    assert resp["ok"] is True
+    assert resp["data"]["cameras"] == rgb_cams
+    registered = calls["register"]["cameras"]
+    assert [c.__name__ for c in registered] == [
+        "OverShoulderLeftCameraCfgWithDepth",
+        "KinovaWristCameraCfgWithDepth",
+        "CustomHandCameraCfgWithDepth",
+    ]
+    assert [c.__name__ for c in registered if not camera_mod.is_robot_mounted_camera_cfg(c)] == [
+        "OverShoulderLeftCameraCfgWithDepth"
+    ]
+    assert original_kinova_cam.data_types == ["rgb"]
+    assert original_hand_cam.data_types == ["rgb"]
+    assert fake_cfg.scene.wrist_cam is not original_kinova_cam
+    assert fake_cfg.scene.hand_cam is not original_hand_cam
+    assert fake_cfg.scene.wrist_cam.data_types == ["rgb", "depth"]
+    assert fake_cfg.scene.hand_cam.data_types == ["rgb", "depth"]
+    assert calls["generate_image_obs"] == registered
+
+
+def test_camera_info_reads_offset_convention_and_validates(loaded):
+    svc = loaded
+    svc.include_depth = True
+    svc.cameras = ["wrist_cam", "hand_cam", "fallback_cam", "sensor_fallback_cam"]
+    image_obs = {}
+    for cam in svc.cameras:
+        image_obs[cam] = np.zeros((1, 2, 4, 3), dtype=np.uint8)
+        image_obs[f"{cam}_depth"] = np.ones((1, 2, 4, 1), dtype=np.float32)
+        image_obs[f"{cam}_K"] = np.eye(3, dtype=np.float32)[None]
+        image_obs[f"{cam}_pos"] = np.zeros((1, 3), dtype=np.float32)
+        image_obs[f"{cam}_quat"] = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    raw = dict(
+        proprio_obs={"arm_joint_pos": np.zeros((1, 7), np.float32)},
+        image_obs=image_obs,
+    )
+    svc.env.reset.return_value = raw, {}
+    svc.cfg = SimpleNamespace(
+        scene=SimpleNamespace(
+            wrist_cam=SimpleNamespace(offset=SimpleNamespace(convention="world")),
+            hand_cam=SimpleNamespace(offset=SimpleNamespace(convention="ros")),
+            fallback_cam=SimpleNamespace(offset=None),
+        )
+    )
+    svc.env.scene = SimpleNamespace(
+        sensors={
+            "sensor_fallback_cam": SimpleNamespace(
+                cfg=SimpleNamespace(offset=SimpleNamespace(convention="opengl"))
+            )
+        }
+    )
+
+    resp = rpc(svc, "reset", include_images=False, include_camera_info=True)
+    assert resp["ok"] is True
+    infos = resp["data"]["obs"]["camera_info"]
+    assert infos["wrist_cam"]["convention"] == "world"
+    assert infos["hand_cam"]["convention"] == "ros"
+    assert infos["fallback_cam"]["convention"] == "opengl"
+    assert infos["sensor_fallback_cam"]["convention"] == "opengl"
+    assert all(infos[cam]["frame"] == "env-local" for cam in svc.cameras)
+
+    svc.cfg.scene.hand_cam = SimpleNamespace(offset=SimpleNamespace(convention="opencv"))
+    with pytest.raises(ValueError, match="Unsupported camera offset convention"):
+        svc._camera_info("hand_cam")
+    bad_resp = rpc(svc, "get_state", include_images=False, include_camera_info=True)
+    assert bad_resp["ok"] is False and bad_resp["error"]["code"] == "INTERNAL_ERROR"
 
 
 def test_depth_not_enabled_error_has_no_side_effects(loaded):

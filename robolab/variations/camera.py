@@ -7,6 +7,31 @@ import isaaclab.sim as sim_utils
 from isaaclab.sensors import CameraCfg, TiledCameraCfg
 from isaaclab.utils import configclass
 
+ROBOT_PRIM_PATH_PREFIX = "{ENV_REGEX_NS}/robot/"
+
+
+def _iter_camera_cfgs(camera_cfg_cls):
+    instance = camera_cfg_cls() if isinstance(camera_cfg_cls, type) else camera_cfg_cls
+    for attr_name in dir(instance):
+        if attr_name.startswith("_"):
+            continue
+        attr_value = getattr(instance, attr_name)
+        if isinstance(attr_value, CameraCfg):
+            yield attr_name, attr_value
+
+
+def robot_mounted_camera_names(camera_cfg_cls) -> list[str]:
+    return [
+        attr_name
+        for attr_name, attr_value in _iter_camera_cfgs(camera_cfg_cls)
+        if isinstance(getattr(attr_value, "prim_path", None), str)
+        and attr_value.prim_path.startswith(ROBOT_PRIM_PATH_PREFIX)
+    ]
+
+
+def is_robot_mounted_camera_cfg(camera_cfg_cls) -> bool:
+    return bool(robot_mounted_camera_names(camera_cfg_cls))
+
 
 def with_depth(camera_cfg_cls):
     """Return a variant of ``camera_cfg_cls`` whose cameras also render depth.
@@ -16,13 +41,9 @@ def with_depth(camera_cfg_cls):
     depth keep their rgb-only render cost. Camera attribute names (and thus
     prim paths and observation term names) are unchanged.
     """
-    instance = camera_cfg_cls()
     overrides = {}
-    for attr_name in dir(instance):
-        if attr_name.startswith("_"):
-            continue
-        attr_value = getattr(instance, attr_name)
-        if isinstance(attr_value, CameraCfg) and "depth" not in attr_value.data_types:
+    for attr_name, attr_value in _iter_camera_cfgs(camera_cfg_cls):
+        if "depth" not in attr_value.data_types:
             camera = copy.deepcopy(attr_value)
             camera.data_types = [*camera.data_types, "depth"]
             overrides[attr_name] = camera

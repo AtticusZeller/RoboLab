@@ -63,11 +63,10 @@ def auto_register_droid_envs_bg_variations(
         DroidCfg,
         DroidJointPositionActionCfg,
         ProprioceptionObservationCfg,
-        WristCameraCfg,
         contact_gripper,
     )
     from robolab.variations.backgrounds import find_and_generate_background_config
-    from robolab.variations.camera import EgocentricMirroredCameraCfg
+    from robolab.variations.camera import EgocentricMirroredCameraCfg, is_robot_mounted_camera_cfg
 
     # Use defaults if not provided
     if backgrounds is None:
@@ -79,9 +78,7 @@ def auto_register_droid_envs_bg_variations(
     print(f"Using {len(backgrounds)} backgrounds: {backgrounds}")
 
     cameras = WRIST_LEFT
-    # WristCameraCfg is robot-mounted (wrist_cam is already attached via DroidCfg).
-    # Including it as a scene mixin breaks spawn ordering (wrist_cam before robot).
-    scene_cameras = [c for c in cameras if c is not WristCameraCfg]
+    scene_cameras = [c for c in cameras if not is_robot_mounted_camera_cfg(c)]
 
     # Generate Observations
     ImageObsCfg = generate_image_obs_from_cameras(cameras)
