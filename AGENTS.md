@@ -22,7 +22,7 @@ Isaac Lab simulation and evaluation benchmark (`origin`: `AtticusZeller/RoboLab`
 | `robolab/robots/`, `robolab/variations/` | Embodiment configs (`droid.py`, `franka.py`, `kinova_gen3.py`), joint-position and EEF IK actions, plus camera, lighting, and background presets. |
 | `robolab/core/` | Simulation runtime: `environments/`, `task/`, `actions/`, `events/`, `observations/`, `sensors/`, `logging/`, `export/` (LeRobot v3.0), `replay/`, `metrics/`, and `world/`. |
 | `robolab/registrations/` | Gymnasium registrations composing tasks × robots × action spaces (`droid/` jointpos, `abs_ik`, `rel_ik`, variations; `kinova/`). |
-| `robolab/eval/` | Policy-agnostic evaluation loop (`runner.py`, `episode.py`, `InferenceClient`, `gt_state.py`, WebSocket transport) invoking `robolab/core/`. |
+| `robolab/eval/` | Policy-agnostic evaluation loop (`runner.py`, `episode.py`, `InferenceClient`, `gt_state.py`, `sim_service.py`, `adapters/`, WebSocket transport) invoking `robolab/core/`. |
 | `policies/` | Policy clients and runners subclassing `InferenceClient` (`pi0_family/`, `ai_native/{common,direct_api,agentic,orchestrated}/`, `cosmos3/`, `gr00t/`, `dreamzero/`, `volo/`); add new backends under `policies/<name>/`. |
 | `scripts/`, `examples/`, `analysis/`, `dashboard/` | Standalone CLIs (`preflight_tasks.py`, `convert_to_lerobot.py`), IK/init-pose demos, result aggregators, and `robolab-dashboard`. |
 | `skills/`, `tests/` | Bundled `agentskills.io` workflows and pytest suite (`conftest.py` launches headless Isaac Sim once per session). |
