@@ -1,0 +1,868 @@
+{
+  "provenance": {
+    "protocol_version": "robolab.sim.v1",
+    "server": "robolab-sim-service",
+    "source_repo": "AtticusZeller/RoboLab",
+    "head_sha": "54ecc8da951ba6acf18ec79583ee8330a07685c6",
+    "task": "BananaInBowlTask",
+    "robot": "droid",
+    "seed": 0,
+    "isaac_stack": "isaac50",
+    "original_shapes": {
+      "over_shoulder_left_camera": {
+        "rgb": [
+          720,
+          1280,
+          3
+        ],
+        "depth": [
+          720,
+          1280
+        ]
+      },
+      "over_shoulder_right_camera": {
+        "rgb": [
+          720,
+          1280,
+          3
+        ],
+        "depth": [
+          720,
+          1280
+        ]
+      },
+      "wrist_cam": {
+        "rgb": [
+          720,
+          1280,
+          3
+        ],
+        "depth": [
+          720,
+          1280
+        ]
+      }
+    },
+    "patch_coords": {
+      "over_shoulder_left_camera": {
+        "rows": [
+          2,
+          3,
+          4,
+          5
+        ],
+        "cols": [
+          876,
+          877,
+          878,
+          879
+        ]
+      },
+      "over_shoulder_right_camera": {
+        "rows": [
+          2,
+          3,
+          4,
+          5
+        ],
+        "cols": [
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "wrist_cam": {
+        "rows": [
+          240,
+          340,
+          440,
+          540
+        ],
+        "cols": [
+          320,
+          533,
+          746,
+          960
+        ]
+      }
+    },
+    "depth_stats": {
+      "over_shoulder_left_camera": {
+        "finite_pixels": 319155,
+        "total_pixels": 921600,
+        "nan_pixels": 0,
+        "inf_pixels": 602445,
+        "min_m": 0.27126,
+        "median_m": 0.63904,
+        "max_m": 1.44882
+      },
+      "over_shoulder_right_camera": {
+        "finite_pixels": 317519,
+        "total_pixels": 921600,
+        "nan_pixels": 0,
+        "inf_pixels": 604081,
+        "min_m": 0.32077,
+        "median_m": 0.64016,
+        "max_m": 1.44967
+      },
+      "wrist_cam": {
+        "finite_pixels": 900616,
+        "total_pixels": 921600,
+        "nan_pixels": 0,
+        "inf_pixels": 20984,
+        "min_m": 0.06738,
+        "median_m": 0.45282,
+        "max_m": 0.58743
+      }
+    },
+    "note": "Real get_state(include_depth=True, include_camera_info=True) response captured from headless serve_sim.py via DroidRobotAdapter. Images/depths are compact 4x4 finite patches; proprio and camera_info are exact real values."
+  },
+  "handshake": {
+    "protocol_version": "robolab.sim.v1",
+    "server": "robolab-sim-service",
+    "privileged": false,
+    "robot": "droid",
+    "action_space": "joint_position",
+    "action_dim": 8,
+    "control_hz": 15.0,
+    "step_dt": 0.06666666666666667,
+    "loaded_task": null
+  },
+  "env_meta": {
+    "protocol_version": "robolab.sim.v1",
+    "server": "robolab-sim-service",
+    "privileged": false,
+    "robot": "droid",
+    "action_space": "joint_position",
+    "action_dim": 8,
+    "control_hz": 15.0,
+    "step_dt": 0.06666666666666667,
+    "loaded_task": "BananaInBowlTask",
+    "instruction": "Pick up the banana and place it in the bowl",
+    "cameras": [
+      "over_shoulder_left_camera",
+      "over_shoulder_right_camera",
+      "wrist_cam"
+    ],
+    "output_dir": "/tmp/sanitized",
+    "max_episode_steps": 750,
+    "seed": 0,
+    "init_pose_noise": 0.0,
+    "init_pose_yaw_deg": null,
+    "include_depth": true,
+    "action_spec": {
+      "mode": "joint_position",
+      "dim": 8,
+      "arm_dof": 7,
+      "gripper_dim": 1,
+      "gripper_threshold": 0.5,
+      "joint_names": [
+        "panda_joint1",
+        "panda_joint2",
+        "panda_joint3",
+        "panda_joint4",
+        "panda_joint5",
+        "panda_joint6",
+        "panda_joint7"
+      ]
+    }
+  },
+  "get_state": {
+    "id": "l3-3",
+    "ok": true,
+    "data": {
+      "step_idx": 0,
+      "terminated": false,
+      "truncated": false,
+      "success": false,
+      "obs": {
+        "proprio": {
+          "arm_joint_pos": {
+            "dtype": "float32",
+            "shape": [
+              7
+            ],
+            "data": [
+              0.0,
+              -0.628319,
+              0.0,
+              -2.513274,
+              0.0,
+              1.884956,
+              0.0
+            ]
+          },
+          "ee_pos": {
+            "dtype": "float32",
+            "shape": [
+              3
+            ],
+            "data": [
+              0.359703,
+              0.0,
+              0.471767
+            ]
+          },
+          "ee_quat": {
+            "dtype": "float32",
+            "shape": [
+              4
+            ],
+            "data": [
+              0.707106,
+              0.0,
+              0.707107,
+              -0.0
+            ]
+          },
+          "eef_pos": {
+            "dtype": "float32",
+            "shape": [
+              3
+            ],
+            "data": [
+              0.359703,
+              0.0,
+              0.471767
+            ]
+          },
+          "eef_quat": {
+            "dtype": "float32",
+            "shape": [
+              4
+            ],
+            "data": [
+              -0.0,
+              -0.707107,
+              0.707107,
+              0.0
+            ]
+          },
+          "gripper_pos": {
+            "dtype": "float32",
+            "shape": [
+              1
+            ],
+            "data": [
+              0.0
+            ]
+          }
+        },
+        "images": {
+          "over_shoulder_left_camera": {
+            "dtype": "uint8",
+            "shape": [
+              4,
+              4,
+              3
+            ],
+            "data": [
+              [
+                [
+                  221,
+                  220,
+                  223
+                ],
+                [
+                  222,
+                  221,
+                  223
+                ],
+                [
+                  222,
+                  221,
+                  223
+                ],
+                [
+                  221,
+                  220,
+                  222
+                ]
+              ],
+              [
+                [
+                  221,
+                  221,
+                  224
+                ],
+                [
+                  222,
+                  222,
+                  224
+                ],
+                [
+                  222,
+                  221,
+                  223
+                ],
+                [
+                  221,
+                  220,
+                  222
+                ]
+              ],
+              [
+                [
+                  222,
+                  222,
+                  225
+                ],
+                [
+                  223,
+                  222,
+                  225
+                ],
+                [
+                  222,
+                  222,
+                  224
+                ],
+                [
+                  221,
+                  220,
+                  223
+                ]
+              ],
+              [
+                [
+                  223,
+                  223,
+                  226
+                ],
+                [
+                  223,
+                  223,
+                  225
+                ],
+                [
+                  222,
+                  222,
+                  224
+                ],
+                [
+                  221,
+                  220,
+                  223
+                ]
+              ]
+            ]
+          },
+          "over_shoulder_right_camera": {
+            "dtype": "uint8",
+            "shape": [
+              4,
+              4,
+              3
+            ],
+            "data": [
+              [
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  231,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  229
+                ]
+              ],
+              [
+                [
+                  231,
+                  230,
+                  230
+                ],
+                [
+                  231,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  229
+                ]
+              ],
+              [
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  229
+                ]
+              ],
+              [
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  230
+                ],
+                [
+                  230,
+                  230,
+                  229
+                ]
+              ]
+            ]
+          },
+          "wrist_cam": {
+            "dtype": "uint8",
+            "shape": [
+              4,
+              4,
+              3
+            ],
+            "data": [
+              [
+                [
+                  225,
+                  206,
+                  176
+                ],
+                [
+                  223,
+                  199,
+                  160
+                ],
+                [
+                  219,
+                  188,
+                  138
+                ],
+                [
+                  212,
+                  184,
+                  135
+                ]
+              ],
+              [
+                [
+                  228,
+                  207,
+                  166
+                ],
+                [
+                  210,
+                  174,
+                  118
+                ],
+                [
+                  208,
+                  175,
+                  126
+                ],
+                [
+                  206,
+                  171,
+                  116
+                ]
+              ],
+              [
+                [
+                  224,
+                  202,
+                  167
+                ],
+                [
+                  220,
+                  203,
+                  33
+                ],
+                [
+                  202,
+                  164,
+                  121
+                ],
+                [
+                  190,
+                  149,
+                  94
+                ]
+              ],
+              [
+                [
+                  223,
+                  201,
+                  167
+                ],
+                [
+                  233,
+                  233,
+                  236
+                ],
+                [
+                  201,
+                  162,
+                  110
+                ],
+                [
+                  120,
+                  41,
+                  42
+                ]
+              ]
+            ]
+          }
+        },
+        "depths": {
+          "over_shoulder_left_camera": {
+            "dtype": "float32",
+            "shape": [
+              4,
+              4
+            ],
+            "data": [
+              [
+                0.46961,
+                0.46877,
+                0.46793,
+                0.46712
+              ],
+              [
+                0.46977,
+                0.46893,
+                0.4681,
+                0.4673
+              ],
+              [
+                0.46994,
+                0.4691,
+                0.46827,
+                0.4675
+              ],
+              [
+                0.4701,
+                0.46927,
+                0.46844,
+                0.4677
+              ]
+            ]
+          },
+          "over_shoulder_right_camera": {
+            "dtype": "float32",
+            "shape": [
+              4,
+              4
+            ],
+            "data": [
+              [
+                0.32335,
+                0.32453,
+                0.32573,
+                0.32694
+              ],
+              [
+                0.32331,
+                0.32447,
+                0.32567,
+                0.32688
+              ],
+              [
+                0.32326,
+                0.3244,
+                0.3256,
+                0.32681
+              ],
+              [
+                0.32321,
+                0.32434,
+                0.32554,
+                0.32675
+              ]
+            ]
+          },
+          "wrist_cam": {
+            "dtype": "float32",
+            "shape": [
+              4,
+              4
+            ],
+            "data": [
+              [
+                0.4556,
+                0.45526,
+                0.45493,
+                0.45459
+              ],
+              [
+                0.47792,
+                0.47755,
+                0.47718,
+                0.47681
+              ],
+              [
+                0.50254,
+                0.46273,
+                0.50173,
+                0.50132
+              ],
+              [
+                0.52984,
+                0.10669,
+                0.52893,
+                0.5101
+              ]
+            ]
+          }
+        },
+        "camera_info": {
+          "over_shoulder_left_camera": {
+            "K": [
+              [
+                499.999969,
+                0.0,
+                640.0
+              ],
+              [
+                0.0,
+                499.999969,
+                360.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "pos": [
+              0.05,
+              0.57,
+              0.66
+            ],
+            "quat_wxyz": [
+              -0.393,
+              -0.1950346,
+              0.3990709,
+              0.8051428
+            ],
+            "frame": "env-local",
+            "convention": "opengl",
+            "height": 720,
+            "width": 1280
+          },
+          "over_shoulder_right_camera": {
+            "K": [
+              [
+                499.999969,
+                0.0,
+                640.0
+              ],
+              [
+                0.0,
+                499.999969,
+                360.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "pos": [
+              0.05,
+              -0.57,
+              0.66
+            ],
+            "quat_wxyz": [
+              0.8050001,
+              0.3991701,
+              -0.1950832,
+              -0.3931676
+            ],
+            "frame": "env-local",
+            "convention": "opengl",
+            "height": 720,
+            "width": 1280
+          },
+          "wrist_cam": {
+            "K": [
+              [
+                666.666687,
+                0.0,
+                640.0
+              ],
+              [
+                0.0,
+                666.666687,
+                360.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "pos": [
+              0.285713,
+              -0.031012,
+              0.460769
+            ],
+            "quat_wxyz": [
+              0.7041807,
+              -0.1138814,
+              -0.1101916,
+              0.6921116
+            ],
+            "frame": "env-local",
+            "convention": "opengl",
+            "height": 720,
+            "width": 1280
+          }
+        }
+      }
+    }
+  },
+  "non_default_convention_variant": {
+    "description": "Same physical 3D camera poses as get_state.data.obs.camera_info, re-expressed with non-opengl conventions (mounted hand_cam in 'ros', over_shoulder_left_camera in 'world', over_shoulder_right_camera in 'ros') for cross-repo robo-harness convention verification.",
+    "camera_mapping": {
+      "hand_cam": "wrist_cam",
+      "over_shoulder_left_camera": "over_shoulder_left_camera",
+      "over_shoulder_right_camera": "over_shoulder_right_camera"
+    },
+    "camera_info": {
+      "hand_cam": {
+        "K": [
+          [
+            666.666687,
+            0.0,
+            640.0
+          ],
+          [
+            0.0,
+            666.666687,
+            360.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "pos": [
+          0.285713,
+          -0.031012,
+          0.460769
+        ],
+        "quat_wxyz": [
+          0.1138814,
+          0.7041807,
+          0.6921115,
+          0.1101916
+        ],
+        "frame": "env-local",
+        "convention": "ros",
+        "height": 720,
+        "width": 1280
+      },
+      "over_shoulder_left_camera": {
+        "K": [
+          [
+            499.999969,
+            0.0,
+            640.0
+          ],
+          [
+            0.0,
+            499.999969,
+            360.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "pos": [
+          0.05,
+          0.57,
+          0.66
+        ],
+        "quat_wxyz": [
+          0.8961241,
+          0.1040533,
+          0.3020187,
+          -0.3080895
+        ],
+        "frame": "env-local",
+        "convention": "world",
+        "height": 720,
+        "width": 1280
+      },
+      "over_shoulder_right_camera": {
+        "K": [
+          [
+            499.999969,
+            0.0,
+            640.0
+          ],
+          [
+            0.0,
+            499.999969,
+            360.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "pos": [
+          0.05,
+          -0.57,
+          0.66
+        ],
+        "quat_wxyz": [
+          0.3991701,
+          -0.805,
+          0.3931676,
+          -0.1950832
+        ],
+        "frame": "env-local",
+        "convention": "ros",
+        "height": 720,
+        "width": 1280
+      }
+    }
+  }
+}

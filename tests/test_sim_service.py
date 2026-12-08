@@ -3,6 +3,7 @@
 
 import copy
 import importlib
+import json
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from websockets.sync.client import connect
 
 from robolab.eval import sim_service
 from robolab.eval.adapters import (
+    CAMERA_CONVENTIONS,
     DroidRobotAdapter,
     RobotAdapter,
     get_robot_adapter,
@@ -1189,3 +1191,101 @@ def test_eval_module_line_count_ratchet():
         line_count = len(py_file.read_text(encoding="utf-8").splitlines())
         rel = py_file.relative_to(eval_dir)
         assert line_count <= 450, f"robolab/eval/{rel} has {line_count} lines (ceiling: 450)"
+
+
+def _quat_wxyz_to_rotmat(quat_wxyz):
+    w, x, y, z = (float(v) for v in quat_wxyz)
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _camera_rotmat_to_ros(quat_wxyz, convention):
+    rot = _quat_wxyz_to_rotmat(quat_wxyz)
+    if convention == "ros":
+        return rot
+    if convention == "opengl":
+        return rot @ np.diag([1.0, -1.0, -1.0])
+    if convention == "world":
+        r_ros_in_world = np.array(
+            [
+                [0.0, 0.0, 1.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        return rot @ r_ros_in_world
+    raise AssertionError(f"Unexpected convention: {convention}")
+
+
+def test_sim_v1_get_state_fixture_schema_and_convention_variants():
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "sim_v1_get_state_sample.json"
+    raw_text = fixture_path.read_text(encoding="utf-8")
+    assert len(raw_text) < 64_000
+    payload = json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid JSON: {c}")))
+
+    assert payload["provenance"]["protocol_version"] == "robolab.sim.v1"
+    assert payload["provenance"]["robot"] == "droid"
+    assert payload["provenance"]["task"] == "BananaInBowlTask"
+
+    handshake = payload["handshake"]
+    assert handshake == SimService().handshake()
+
+    env_meta = payload["env_meta"]
+    assert env_meta["privileged"] is False
+    assert "scene_usd_path" not in env_meta
+    assert env_meta["include_depth"] is True
+    assert env_meta["action_spec"] == DroidRobotAdapter().action_spec()
+    cameras = env_meta["cameras"]
+    assert cameras == ["over_shoulder_left_camera", "over_shoulder_right_camera", "wrist_cam"]
+
+    get_state = payload["get_state"]
+    assert get_state["ok"] is True
+    data = get_state["data"]
+    assert "privileged" not in data
+    obs = data["obs"]
+    assert set(obs) == {"proprio", "images", "depths", "camera_info"}
+    assert "arm_joint_pos" in obs["proprio"]
+    assert obs["proprio"]["arm_joint_pos"]["shape"] == [7]
+    assert obs["proprio"]["arm_joint_pos"]["dtype"] == "float32"
+
+    expected_ci_keys = {"K", "pos", "quat_wxyz", "frame", "convention", "height", "width"}
+    for cam in cameras:
+        img = np.asarray(obs["images"][cam]["data"], dtype=np.uint8)
+        assert img.shape == tuple(obs["images"][cam]["shape"]) and img.ndim == 3 and img.shape[2] == 3
+        depth = np.asarray(obs["depths"][cam]["data"], dtype=np.float32)
+        assert depth.shape == tuple(obs["depths"][cam]["shape"]) and depth.ndim == 2
+        assert np.isfinite(depth).all() and float(depth.min()) > 0.0
+        ci = obs["camera_info"][cam]
+        assert set(ci) == expected_ci_keys
+        assert ci["frame"] == "env-local"
+        assert ci["convention"] == "opengl"
+        assert np.asarray(ci["K"]).shape == (3, 3)
+        assert np.asarray(ci["pos"]).shape == (3,)
+        quat = np.asarray(ci["quat_wxyz"], dtype=np.float64)
+        assert quat.shape == (4,)
+        np.testing.assert_allclose(np.linalg.norm(quat), 1.0, atol=1e-5)
+
+    variant = payload["non_default_convention_variant"]
+    variant_ci = variant["camera_info"]
+    assert "hand_cam" in variant_ci
+    assert variant_ci["hand_cam"]["convention"] == "ros"
+    assert variant_ci["over_shoulder_left_camera"]["convention"] == "world"
+    assert variant_ci["over_shoulder_right_camera"]["convention"] == "ros"
+    for alias, base_cam in variant["camera_mapping"].items():
+        v_ci = variant_ci[alias]
+        b_ci = obs["camera_info"][base_cam]
+        assert set(v_ci) == expected_ci_keys
+        assert v_ci["convention"] in CAMERA_CONVENTIONS and v_ci["convention"] != "opengl"
+        assert v_ci["frame"] == b_ci["frame"] == "env-local"
+        assert v_ci["pos"] == b_ci["pos"]
+        assert v_ci["K"] == b_ci["K"]
+        r_variant = _camera_rotmat_to_ros(v_ci["quat_wxyz"], v_ci["convention"])
+        r_base = _camera_rotmat_to_ros(b_ci["quat_wxyz"], b_ci["convention"])
+        np.testing.assert_allclose(r_variant, r_base, atol=1e-5)
