@@ -1,0 +1,40 @@
+source_roots = ["."]
+exclude = [
+    "**/__pycache__",
+    "**/*egg-info",
+    "assets",
+    "docs",
+    "tests",
+    "output",
+]
+
+[[modules]]
+path = "robolab.eval.sim_service"
+depends_on = [
+    "robolab.eval.adapters",
+    "robolab.eval.websocket_transport",
+]
+
+[[modules]]
+path = "robolab.eval.websocket_transport"
+depends_on = []
+
+[[modules]]
+path = "robolab.eval.adapters.base"
+depends_on = []
+
+[[modules]]
+path = "robolab.eval.adapters"
+depends_on = [
+    "robolab.eval.adapters.base",
+    "robolab.robots",
+    "robolab.registrations",
+]
+
+[[modules]]
+path = "robolab.robots"
+unchecked = true
+
+[[modules]]
+path = "robolab.registrations"
+unchecked = true

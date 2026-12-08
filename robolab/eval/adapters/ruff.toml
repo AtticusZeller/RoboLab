@@ -1,0 +1,4 @@
+extend = "../ruff.toml"
+
+[lint.per-file-ignores]
+"!{base,__init__}.py" = ["TID251"]

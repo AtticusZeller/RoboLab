@@ -1,0 +1,8 @@
+extend = "../../pyproject.toml"
+
+[lint]
+extend-select = ["TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"robolab.robots".msg = "Obtain robot-specific configuration via robolab.eval.adapters.RobotAdapter"
+"robolab.registrations".msg = "Obtain robot-specific configuration via robolab.eval.adapters.RobotAdapter"

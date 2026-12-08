@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import importlib
 import sys
 import threading
@@ -14,6 +15,14 @@ import pytest
 from websockets.sync.client import connect
 
 from robolab.eval import sim_service
+from robolab.eval.adapters import (
+    DroidRobotAdapter,
+    RobotAdapter,
+    get_robot_adapter,
+    register_robot_adapter,
+    resolve_camera_convention,
+    unregister_robot_adapter,
+)
 from robolab.eval.sim_service import SimService
 from robolab.eval.websocket_transport import MsgPackNumpy
 
@@ -976,3 +985,207 @@ def test_unprivileged_depth_and_camera_info_contract(loaded):
     }
     assert set(rpc(svc, "get_state")["data"]["obs"]) == {"proprio", "images"}
     svc._privileged.assert_not_called()
+
+
+def test_robot_adapter_registry_and_validation():
+    droid = get_robot_adapter("droid")
+    assert isinstance(droid, DroidRobotAdapter)
+    assert isinstance(droid, RobotAdapter)
+    assert droid.name == "droid"
+    assert list(droid.arm_joints) == [f"panda_joint{i}" for i in range(1, 8)]
+    assert droid.action_spec()["dim"] == 8
+
+    with pytest.raises(ValueError, match="Unknown robot adapter"):
+        get_robot_adapter("nonexistent_robot")
+    with pytest.raises(ValueError, match="Unknown robot adapter"):
+        SimService(robot="nonexistent_robot")
+    with pytest.raises(ValueError, match="already registered"):
+        register_robot_adapter(DroidRobotAdapter())
+
+
+def test_custom_robot_adapter_dispatches_hand_cam_and_non_opengl_conventions(monkeypatch, tmp_path):
+    calls, fake_cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    camera_mod, FakeCameraCfg, FakeTiledCameraCfg = _import_real_camera_variation_module(monkeypatch)
+    monkeypatch.setitem(sys.modules, "robolab.registrations.droid.camera_presets", None)
+    monkeypatch.setitem(sys.modules, "robolab.registrations.droid.auto_env_registrations_jointpos", None)
+    monkeypatch.setitem(sys.modules, "robolab.robots.droid", None)
+
+    original_hand_cam = FakeCameraCfg(
+        prim_path="{ENV_REGEX_NS}/robot/flange/hand_cam",
+        data_types=["rgb"],
+        offset=FakeCameraCfg.OffsetCfg(convention="ros"),
+    )
+    original_top_cam = FakeTiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/top_cam",
+        data_types=["rgb"],
+        offset=FakeTiledCameraCfg.OffsetCfg(convention="world"),
+    )
+    fake_cfg.scene.hand_cam = original_hand_cam
+    fake_cfg.scene.top_cam = original_top_cam
+    fake_cfg.observations = SimpleNamespace(image_obs="initial")
+
+    class CustomHandCamCfg:
+        hand_cam = original_hand_cam
+
+    class CustomTopCamCfg:
+        top_cam = original_top_cam
+
+    adapter_calls = {}
+
+    class CustomFlexivMockAdapter:
+        name = "custom_arm"
+        arm_joints = tuple(f"arm_joint{i}" for i in range(1, 7))
+        default_camera_preset = "HAND_TOP"
+        control_hz = 20.0
+        step_dt = 0.05
+
+        def action_spec(self):
+            return {
+                "mode": "joint_position",
+                "dim": 7,
+                "arm_dof": 6,
+                "gripper_dim": 1,
+                "gripper_threshold": 0.5,
+                "joint_names": list(self.arm_joints),
+            }
+
+        def resolve_camera_preset(self, camera_preset):
+            adapter_calls["preset"] = camera_preset
+            if camera_preset != "HAND_TOP":
+                raise ValueError(f"Unknown custom_arm camera preset: {camera_preset!r}")
+            return [CustomHandCamCfg, CustomTopCamCfg]
+
+        def register_envs(self, *, task_dirs, task, cameras, include_depth=False):
+            registered = [camera_mod.with_depth(cam) for cam in cameras] if include_depth else list(cameras)
+            adapter_calls["register_envs"] = dict(
+                task_dirs=task_dirs, task=task, cameras=registered, include_depth=include_depth
+            )
+            return registered
+
+        def enable_robot_mounted_camera_depth(self, cfg, cameras):
+            mounted = [
+                name
+                for cam in cameras
+                if camera_mod.is_robot_mounted_camera_cfg(cam)
+                for name in camera_mod.robot_mounted_camera_names(cam)
+            ]
+            adapter_calls["mounted_depth"] = list(mounted)
+            for cam_name in mounted:
+                sensor_cfg = copy.deepcopy(getattr(cfg.scene, cam_name))
+                if "depth" not in sensor_cfg.data_types:
+                    sensor_cfg.data_types = [*sensor_cfg.data_types, "depth"]
+                setattr(cfg.scene, cam_name, sensor_cfg)
+            cfg.observations.image_obs = ("custom_image_obs", list(cameras))
+
+        def camera_convention(self, cfg, env, camera):
+            return resolve_camera_convention(cfg, env, camera)
+
+    cams = ["hand_cam", "top_cam"]
+    height, width = 2, 4
+    expected_depths = {
+        "hand_cam": np.full((height, width), 0.42, dtype=np.float32),
+        "top_cam": np.full((height, width), 1.25, dtype=np.float32),
+    }
+    image_obs = {}
+    for cam in cams:
+        image_obs[cam] = np.zeros((1, height, width, 3), dtype=np.uint8)
+        image_obs[f"{cam}_depth"] = expected_depths[cam][None, :, :, None]
+        image_obs[f"{cam}_K"] = np.eye(3, dtype=np.float32)[None]
+        image_obs[f"{cam}_pos"] = np.array([[0.1, 0.2, 0.3]], dtype=np.float32)
+        image_obs[f"{cam}_quat"] = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    raw = dict(proprio_obs={"arm_joint_pos": np.zeros((1, 6), np.float32)}, image_obs=image_obs)
+
+    orig_create_env = sys.modules["robolab.core.environments.runtime"].create_env
+
+    def create_custom_env(cfg, **kwargs):
+        env, out_cfg = orig_create_env(cfg, **kwargs)
+        env.observation_manager.active_terms["image_obs"] = [
+            "hand_cam",
+            "hand_cam_depth",
+            "hand_cam_pos",
+            "hand_cam_quat",
+            "hand_cam_K",
+            "top_cam",
+            "top_cam_depth",
+            "top_cam_pos",
+            "top_cam_quat",
+            "top_cam_K",
+        ]
+        env.all_terminated = False
+        env.termination_manager = SimpleNamespace(terminated=[False])
+        env.recorder_manager = Mock(active_terms=[])
+        env.reset_eval_state = Mock()
+        env.reset = Mock(return_value=(raw, {}))
+        return env, out_cfg
+
+    monkeypatch.setattr(sys.modules["robolab.core.environments.runtime"], "create_env", create_custom_env)
+
+    adapter = CustomFlexivMockAdapter()
+    assert isinstance(adapter, RobotAdapter)
+    register_robot_adapter(adapter)
+    try:
+        svc = SimService(robot="custom_arm")
+        svc._advance = Mock(return_value=(raw, False, False))
+        svc._video_writer = Mock(side_effect=lambda path: Mock())
+
+        hs = svc.handshake()
+        assert hs["robot"] == "custom_arm"
+        assert hs["action_dim"] == 7
+        assert hs["control_hz"] == 20.0
+        assert hs["step_dt"] == 0.05
+
+        bad_preset = rpc(svc, "load_task", task="CustomBenchTask", camera_preset="WRIST_LEFT_RIGHT")
+        assert bad_preset["ok"] is False and bad_preset["error"]["code"] == "INVALID_REQUEST"
+
+        load_resp = rpc(svc, "load_task", task="CustomBenchTask", output_dir=str(tmp_path), include_depth=True)
+        assert load_resp["ok"] is True
+        assert adapter_calls["preset"] == "HAND_TOP"
+        assert adapter_calls["mounted_depth"] == ["hand_cam"]
+        assert original_hand_cam.data_types == ["rgb"]
+        assert fake_cfg.scene.hand_cam.data_types == ["rgb", "depth"]
+        assert load_resp["data"]["cameras"] == cams
+        assert load_resp["data"]["action_spec"]["dim"] == 7
+        assert load_resp["data"]["action_spec"]["joint_names"] == [f"arm_joint{i}" for i in range(1, 7)]
+
+        reset_resp = rpc(svc, "reset", include_images=True, include_depth=True, include_camera_info=True)
+        assert reset_resp["ok"] is True
+        obs = reset_resp["data"]["obs"]
+        np.testing.assert_array_equal(obs["depths"]["hand_cam"], expected_depths["hand_cam"])
+        np.testing.assert_array_equal(obs["depths"]["top_cam"], expected_depths["top_cam"])
+        assert obs["camera_info"]["hand_cam"]["convention"] == "ros"
+        assert obs["camera_info"]["top_cam"]["convention"] == "world"
+        assert obs["camera_info"]["hand_cam"]["frame"] == "env-local"
+        assert obs["camera_info"]["top_cam"]["frame"] == "env-local"
+
+        bad_step = rpc(svc, "step_trajectory", actions=np.zeros((2, 8), np.float32))
+        assert bad_step["ok"] is False and bad_step["error"]["code"] == "INVALID_ACTION_SHAPE"
+        svc._advance.assert_not_called()
+
+        ok_step = rpc(
+            svc,
+            "step_trajectory",
+            actions=np.zeros((2, 7), np.float32),
+            include_depth=True,
+            include_camera_info=True,
+        )
+        assert ok_step["ok"] is True
+        assert ok_step["data"]["steps_executed"] == 2
+        assert ok_step["data"]["obs"]["camera_info"]["hand_cam"]["convention"] == "ros"
+        assert ok_step["data"]["obs"]["camera_info"]["top_cam"]["convention"] == "world"
+    finally:
+        unregister_robot_adapter("custom_arm")
+
+
+def test_eval_module_line_count_ratchet():
+    eval_dir = Path(sim_service.__file__).resolve().parent
+    sim_service_lines = len((eval_dir / "sim_service.py").read_text(encoding="utf-8").splitlines())
+    assert sim_service_lines <= 903, (
+        f"robolab/eval/sim_service.py grew to {sim_service_lines} lines (ratchet ceiling: 903); "
+        "extract new responsibilities into dedicated robolab/eval/ modules"
+    )
+    for py_file in sorted(eval_dir.rglob("*.py")):
+        if py_file.name == "sim_service.py":
+            continue
+        line_count = len(py_file.read_text(encoding="utf-8").splitlines())
+        rel = py_file.relative_to(eval_dir)
+        assert line_count <= 450, f"robolab/eval/{rel} has {line_count} lines (ceiling: 450)"

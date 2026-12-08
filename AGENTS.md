@@ -58,6 +58,7 @@ Run inside the active Isaac stack venv (`export OMNI_KIT_ACCEPT_EULA=Y` on first
 | Rule | Enforced by |
 |---|---|
 | Import order (`I`) and first-party/IsaacLab grouping | `uv run ruff check .` (`pyproject.toml`) |
+| `robolab.eval` robot-decoupling boundary (no `robolab.robots` / `robolab.registrations` outside `adapters/`) | `uvx tach check` (`tach.toml`) and `ruff check robolab/eval/` (`robolab/eval/ruff.toml` `TID251`) |
 | Mutually exclusive Isaac stacks (`isaac50`/`isaac51`/`isaac60`) | `[tool.uv].conflicts` in `pyproject.toml` |
 | Task schemas, frame contracts, GT state, recorder/exporter, sim smoke | `uv run pytest tests/` and `scripts/preflight_tasks.py` |
 | Randomized initial-pose safety on new or edited scenes/tasks | `examples/check_init_pose.py` + `robolab-init-pose-check` |
