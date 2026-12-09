@@ -12,6 +12,7 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass
 
+from robolab.core.sensors.camera_utils import get_camera_world_pose
 from robolab.core.utils.isaaclab_compat import as_torch, quat_isaaclab_to_wxyz
 
 
@@ -61,13 +62,15 @@ def image_safe(
 def camera_pos(env: Any, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Camera position, env-local frame (world minus env origin), meters. Shape (num_envs, 3)."""
     sensor = env.scene.sensors[sensor_cfg.name]
-    return as_torch(sensor.data.pos_w) - env.scene.env_origins
+    pos_w, _ = get_camera_world_pose(sensor, env=env, convention="opengl")
+    return pos_w - env.scene.env_origins
 
 
 def camera_quat(env: Any, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Camera orientation, world frame, OpenGL convention, (w, x, y, z). Shape (num_envs, 4)."""
     sensor = env.scene.sensors[sensor_cfg.name]
-    return quat_isaaclab_to_wxyz(as_torch(sensor.data.quat_w_opengl))
+    _, quat_w_opengl = get_camera_world_pose(sensor, env=env, convention="opengl")
+    return quat_w_opengl
 
 
 def camera_intrinsics(env: Any, sensor_cfg: SceneEntityCfg) -> torch.Tensor:

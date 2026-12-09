@@ -61,6 +61,7 @@ _WRIST_CAM = TiledCameraCfg(
     height=720,
     width=1280,
     data_types=["rgb"],
+    update_latest_camera_pose=True,
     spawn=sim_utils.PinholeCameraCfg(
         focal_length=2.8,
         focus_distance=28.0,

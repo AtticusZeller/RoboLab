@@ -40,6 +40,7 @@ _WRIST_CAM = TiledCameraCfg(
     height=720,
     width=1280,
     data_types=["rgb"],
+    update_latest_camera_pose=True,
     spawn=sim_utils.PinholeCameraCfg(
         # Match the 1280x720 intrinsics packaged with the Kinova description.
         focal_length=3.895,
