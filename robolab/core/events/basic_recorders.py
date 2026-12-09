@@ -10,7 +10,7 @@ from isaaclab.sensors import Camera
 from isaaclab.utils import configclass
 from isaaclab.utils.math import subtract_frame_transforms
 
-from robolab.core.sensors.camera_utils import is_camera
+from robolab.core.sensors.camera_utils import get_camera_world_pose, is_camera
 from robolab.core.utils.isaaclab_compat import (
     as_torch,
     quat_isaaclab_to_wxyz,
@@ -58,23 +58,15 @@ class InitialStateRecorder(RecorderTerm):
         """
         camera_poses = {}
         origins = self._env.scene.env_origins[:, 0:3]
+        selected_origins = origins[env_ids] if env_ids is not None else origins
         for name, camera in self._cameras.items():
-            if env_ids is not None:
-                camera_poses[name] = {
-                    "position": (as_torch(camera.data.pos_w)[env_ids] - origins[env_ids]).clone(),
-                    # ``ros`` describes the camera axes, not a stable tensor
-                    # ordering. Isaac Lab 2 returns WXYZ and 3 returns XYZW.
-                    "orientation": quat_isaaclab_to_wxyz(
-                        as_torch(camera.data.quat_w_ros)[env_ids]
-                    ).clone(),
-                }
-            else:
-                camera_poses[name] = {
-                    "position": (as_torch(camera.data.pos_w) - origins).clone(),
-                    "orientation": quat_isaaclab_to_wxyz(
-                        as_torch(camera.data.quat_w_ros)
-                    ).clone(),
-                }
+            pos_w, quat_w_ros = get_camera_world_pose(
+                camera, env=self._env, convention="ros", env_ids=env_ids
+            )
+            camera_poses[name] = {
+                "position": (pos_w - selected_origins).clone(),
+                "orientation": quat_w_ros.clone(),
+            }
         return camera_poses
 
     def extract_env_ids_values(self, value, env_ids):
@@ -284,21 +276,15 @@ class InitialCameraExtrinsicsRecorder(RecorderTerm):
         """
         camera_poses = {}
         origins = self._env.scene.env_origins[:, 0:3]
+        selected_origins = origins[env_ids] if env_ids is not None else origins
         for name, camera in self._cameras.items():
-            if env_ids is not None:
-                camera_poses[name] = {
-                    "position": (as_torch(camera.data.pos_w)[env_ids] - origins[env_ids]).clone(),
-                    "orientation": quat_isaaclab_to_wxyz(
-                        as_torch(camera.data.quat_w_ros)[env_ids]
-                    ).clone(),
-                }
-            else:
-                camera_poses[name] = {
-                    "position": (as_torch(camera.data.pos_w) - origins).clone(),
-                    "orientation": quat_isaaclab_to_wxyz(
-                        as_torch(camera.data.quat_w_ros)
-                    ).clone(),
-                }
+            pos_w, quat_w_ros = get_camera_world_pose(
+                camera, env=self._env, convention="ros", env_ids=env_ids
+            )
+            camera_poses[name] = {
+                "position": (pos_w - selected_origins).clone(),
+                "orientation": quat_w_ros.clone(),
+            }
         return camera_poses
 
     def record_post_reset(self, env_ids: Sequence[int] | None):
