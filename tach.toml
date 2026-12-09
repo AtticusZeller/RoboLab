@@ -12,8 +12,13 @@ exclude = [
 path = "robolab.eval.sim_service"
 depends_on = [
     "robolab.eval.adapters",
+    "robolab.eval.scene_meshes",
     "robolab.eval.websocket_transport",
 ]
+
+[[modules]]
+path = "robolab.eval.scene_meshes"
+depends_on = []
 
 [[modules]]
 path = "robolab.eval.websocket_transport"

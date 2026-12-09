@@ -16,6 +16,24 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from robolab.eval.adapters import get_robot_adapter
+from robolab.eval.scene_meshes import (
+    BOX_FACES as BOX_FACES,
+)
+from robolab.eval.scene_meshes import (
+    DEFAULT_MAX_FACES,
+    _extract_com_local,
+    extract_prim_asset_id,
+    extract_prim_mesh,
+)
+from robolab.eval.scene_meshes import (
+    _decimate_mesh as _decimate_mesh,
+)
+from robolab.eval.scene_meshes import (
+    _triangulate_faces as _triangulate_faces,
+)
+from robolab.eval.scene_meshes import (
+    normalize_asset_id as normalize_asset_id,
+)
 from robolab.eval.websocket_transport import MsgPackNumpy
 
 LOG = logging.getLogger(__name__)
@@ -43,24 +61,6 @@ BOOL_FLAGS = PRIVILEGED_FLAGS | {
 }
 CAMERA_AUX_SUFFIXES = ("_depth", "_pos", "_quat", "_K")
 INIT_POSE_EVENT_NAME = "randomize_init_pose"
-DEFAULT_MAX_FACES = 4000
-BOX_FACES = np.array(
-    [
-        [0, 2, 3],
-        [0, 3, 1],
-        [4, 5, 7],
-        [4, 7, 6],
-        [0, 1, 5],
-        [0, 5, 4],
-        [2, 6, 7],
-        [2, 7, 3],
-        [0, 4, 6],
-        [0, 6, 2],
-        [1, 3, 7],
-        [1, 7, 5],
-    ],
-    dtype=np.int32,
-)
 
 
 class RequestError(Exception):
@@ -91,167 +91,6 @@ def _seed(value):
     if type(value) is not int or value < 0:
         raise RequestError("seed must be a nonnegative integer")
     return value
-
-
-def _triangulate_faces(face_vertex_counts, face_vertex_indices, num_vertices):
-    counts = np.asarray(face_vertex_counts, dtype=np.int64).ravel()
-    indices = np.asarray(face_vertex_indices, dtype=np.int64).ravel()
-    if counts.size == 0 or indices.size == 0 or num_vertices <= 0:
-        return np.empty((0, 3), dtype=np.int32)
-    if int(counts.sum()) > indices.size:
-        raise ValueError("face_vertex_indices shorter than sum(face_vertex_counts)")
-    if np.all(counts == 3):
-        tris = indices[: counts.size * 3].reshape(-1, 3)
-    elif np.all(counts == 4):
-        quads = indices[: counts.size * 4].reshape(-1, 4)
-        tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]], axis=0)
-    else:
-        offsets = np.cumsum(counts) - counts
-        chunks = []
-        for count in np.unique(counts):
-            if count < 3:
-                continue
-            starts = offsets[counts == count]
-            poly = indices[starts[:, None] + np.arange(int(count))[None, :]]
-            for k in range(1, int(count) - 1):
-                chunks.append(poly[:, [0, k, k + 1]])
-        tris = np.concatenate(chunks, axis=0) if chunks else np.empty((0, 3), dtype=np.int64)
-    if tris.size == 0:
-        return np.empty((0, 3), dtype=np.int32)
-    valid = (
-        (tris >= 0).all(axis=1)
-        & (tris < num_vertices).all(axis=1)
-        & (tris[:, 0] != tris[:, 1])
-        & (tris[:, 1] != tris[:, 2])
-        & (tris[:, 2] != tris[:, 0])
-    )
-    return np.ascontiguousarray(tris[valid], dtype=np.int32)
-
-
-def _compact_mesh(vertices, faces):
-    verts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
-    tris = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
-    if len(verts) == 0 or len(tris) == 0:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
-    finite_verts = np.isfinite(verts).all(axis=1)
-    valid = (
-        (tris >= 0).all(axis=1)
-        & (tris < len(verts)).all(axis=1)
-        & (tris[:, 0] != tris[:, 1])
-        & (tris[:, 1] != tris[:, 2])
-        & (tris[:, 2] != tris[:, 0])
-    )
-    tris = tris[valid]
-    if len(tris) == 0:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
-    tris = tris[finite_verts[tris].all(axis=1)]
-    if len(tris) == 0:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
-    used, inverse = np.unique(tris.ravel(), return_inverse=True)
-    return (
-        np.ascontiguousarray(verts[used], dtype=np.float32),
-        np.ascontiguousarray(inverse.reshape(-1, 3), dtype=np.int32),
-    )
-
-
-def _cluster_mesh(vertices, faces, grid_res):
-    vmin = vertices.min(axis=0)
-    vmax = vertices.max(axis=0)
-    extent = np.maximum(vmax - vmin, 1e-9)
-    normed = (vertices - vmin) / extent
-    cell = np.clip(np.floor(normed * grid_res).astype(np.int64), 0, grid_res - 1)
-    keys = (cell[:, 0] * grid_res + cell[:, 1]) * grid_res + cell[:, 2]
-    _, inverse = np.unique(keys, return_inverse=True)
-    mapped = inverse[faces]
-    valid = (mapped[:, 0] != mapped[:, 1]) & (mapped[:, 1] != mapped[:, 2]) & (mapped[:, 2] != mapped[:, 0])
-    mapped = mapped[valid]
-    if len(mapped) == 0:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
-    sorted_tri = np.sort(mapped, axis=1)
-    _, first_idx = np.unique(sorted_tri, axis=0, return_index=True)
-    kept_faces = mapped[np.sort(first_idx)]
-
-    num_clusters = int(inverse.max()) + 1
-    counts = np.bincount(inverse, minlength=num_clusters).astype(np.float64)
-    rep = np.empty((num_clusters, 3), dtype=np.float64)
-    for axis in range(3):
-        rep[:, axis] = np.bincount(inverse, weights=vertices[:, axis], minlength=num_clusters) / counts
-        min_clusters = np.unique(inverse[vertices[:, axis] <= vmin[axis] + 1e-7])
-        max_clusters = np.unique(inverse[vertices[:, axis] >= vmax[axis] - 1e-7])
-        rep[min_clusters, axis] = vmin[axis]
-        rep[max_clusters, axis] = vmax[axis]
-    return _compact_mesh(rep, kept_faces)
-
-
-def _select_face_subset(vertices, faces, max_faces):
-    extremal_verts = set()
-    for axis in range(3):
-        extremal_verts.add(int(np.argmin(vertices[:, axis])))
-        extremal_verts.add(int(np.argmax(vertices[:, axis])))
-    pinned = []
-    pinned_set = set()
-    for v_idx in sorted(extremal_verts):
-        hits = np.flatnonzero((faces == v_idx).any(axis=1))
-        if len(hits):
-            f_idx = int(hits[0])
-            if f_idx not in pinned_set:
-                pinned.append(f_idx)
-                pinned_set.add(f_idx)
-                if len(pinned) >= max_faces:
-                    break
-    if len(pinned) < max_faces:
-        remaining = np.array([i for i in range(len(faces)) if i not in pinned_set], dtype=np.int64)
-        need = min(max_faces - len(pinned), len(remaining))
-        if need > 0:
-            picks = np.linspace(0, len(remaining) - 1, need, dtype=np.int64)
-            selected = np.concatenate([np.array(pinned, dtype=np.int64), remaining[picks]])
-        else:
-            selected = np.array(pinned, dtype=np.int64)
-    else:
-        selected = np.array(pinned[:max_faces], dtype=np.int64)
-    selected.sort()
-    return _compact_mesh(vertices, faces[selected])
-
-
-def _decimate_mesh(vertices, faces, max_faces):
-    verts, tris = _compact_mesh(vertices, faces)
-    if len(tris) <= max_faces:
-        return verts, tris
-    verts64 = verts.astype(np.float64)
-    tris64 = tris.astype(np.int64)
-    hi = min(512, max(8, int(np.ceil(np.sqrt(len(tris64)))) * 2))
-    lo = 2
-    best = None
-    fallback_candidate = (verts64, tris64)
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        c_verts, c_faces = _cluster_mesh(verts64, tris64, mid)
-        count = len(c_faces)
-        if 0 < count <= max_faces:
-            best = (c_verts, c_faces)
-            lo = mid + 1
-        elif count == 0:
-            lo = mid + 1
-        else:
-            if count < len(fallback_candidate[1]):
-                fallback_candidate = (c_verts.astype(np.float64), c_faces.astype(np.int64))
-            hi = mid - 1
-    if best is not None:
-        return best
-    return _select_face_subset(fallback_candidate[0], fallback_candidate[1], max_faces)
-
-
-def _extract_com_local(body):
-    data = getattr(body, "data", None)
-    com = getattr(data, "body_com_pos_b", None) if data is not None else None
-    if com is None:
-        return None
-    arr = np.asarray(_array(com[0]), dtype=np.float32)
-    if arr.ndim == 2 and arr.shape == (1, 3):
-        arr = arr[0]
-    if arr.shape != (3,) or not np.isfinite(arr).all():
-        return None
-    return np.ascontiguousarray(arr, dtype=np.float32)
 
 
 class SimService:
@@ -696,79 +535,37 @@ class SimService:
 
     @staticmethod
     def _extract_prim_mesh(prim, max_faces):
-        from pxr import Usd, UsdGeom
+        return extract_prim_mesh(prim, max_faces)
 
-        from robolab.core.utils import usd_utils
-
-        time_code = Usd.TimeCode.Default()
-        xform_cache = UsdGeom.XformCache(time_code)
-        root_to_world = xform_cache.GetLocalToWorldTransform(prim)
-        world_to_root_rigid = root_to_world.RemoveScaleShear().GetInverse()
-
-        def collect(include_hidden):
-            all_vertices = []
-            all_faces = []
-            vertex_offset = 0
-            for child in Usd.PrimRange(prim, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate)):
-                if not child.IsA(UsdGeom.Mesh):
-                    continue
-                if not include_hidden:
-                    imageable = UsdGeom.Imageable(child)
-                    if imageable.ComputeVisibility(time_code) == UsdGeom.Tokens.invisible:
-                        continue
-                    if imageable.ComputePurpose() == UsdGeom.Tokens.guide:
-                        continue
-                mesh = UsdGeom.Mesh(child)
-                points = mesh.GetPointsAttr().Get(time_code)
-                counts = mesh.GetFaceVertexCountsAttr().Get(time_code)
-                indices = mesh.GetFaceVertexIndicesAttr().Get(time_code)
-                if points is None or counts is None or indices is None or len(points) == 0 or len(counts) == 0:
-                    continue
-                pts = np.asarray(points, dtype=np.float64)
-                if pts.ndim != 2 or pts.shape[1] != 3:
-                    continue
-                tris = _triangulate_faces(counts, indices, len(pts))
-                if len(tris) == 0:
-                    continue
-                child_to_world = xform_cache.GetLocalToWorldTransform(child)
-                rel = np.asarray(child_to_world * world_to_root_rigid, dtype=np.float64)
-                local_pts = pts @ rel[:3, :3] + rel[3, :3]
-                if np.linalg.det(rel[:3, :3]) < 0.0:
-                    tris = tris[:, [0, 2, 1]]
-                all_vertices.append(local_pts)
-                all_faces.append(tris + vertex_offset)
-                vertex_offset += len(local_pts)
-            return all_vertices, all_faces
-
-        all_vertices, all_faces = collect(include_hidden=False)
-        if not all_vertices:
-            all_vertices, all_faces = collect(include_hidden=True)
-        if not all_vertices:
-            corners, _ = usd_utils.get_bbox(prim)
-            box_verts = np.asarray([[c[0], c[1], c[2]] for c in corners], dtype=np.float64)
-            return _decimate_mesh(box_verts, BOX_FACES, max_faces)
-        vertices = np.concatenate(all_vertices, axis=0)
-        faces = np.concatenate(all_faces, axis=0)
-        return _decimate_mesh(vertices, faces, max_faces)
+    @staticmethod
+    def _extract_prim_asset_id(prim, scene_usd_path=None, assets_dir=None):
+        return extract_prim_asset_id(prim, scene_usd_path=scene_usd_path, assets_dir=assets_dir)
 
     def _build_scene_meshes(self, max_faces):
+        from robolab import constants
         from robolab.core.world.world_state import get_world
         from robolab.eval.gt_state import GroundTruthStateExporter
 
         world = get_world(self.env)
         fixture_names = GroundTruthStateExporter.FIXTURE_NAMES
         names = [n for n in self.cfg.contact_object_list if n != "robot" and n in world.entities]
+        scene_cfg = getattr(getattr(self.cfg, "scene", None), "scene", None)
+        scene_usd_path = getattr(getattr(scene_cfg, "spawn", None), "usd_path", None)
         meshes = {}
         for name in names:
             prim = world._get_prim(name, env_id=0)
             vertices, faces = self._extract_prim_mesh(prim, max_faces)
             is_fixture = name in fixture_names or name in world.extras
             com_local = _extract_com_local(world.objects[name]) if name in world.objects else None
+            asset_id = self._extract_prim_asset_id(
+                prim, scene_usd_path=scene_usd_path, assets_dir=constants.ASSET_DIR
+            )
             meshes[name] = dict(
                 vertices=vertices,
                 faces=faces,
                 com_local=com_local,
                 is_fixture=bool(is_fixture),
+                asset_id=asset_id,
             )
         return meshes
 

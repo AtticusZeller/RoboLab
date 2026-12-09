@@ -425,12 +425,14 @@ def test_get_scene_meshes_privilege_validation_and_cache(loaded, monkeypatch):
             faces=np.array([[0, 1, 2]], dtype=np.int32),
             com_local=np.array([0.1, 0.2, 0.3], dtype=np.float32),
             is_fixture=False,
+            asset_id="objects/ycb/banana.usd",
         ),
         "table": dict(
             vertices=np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=np.float32),
             faces=np.array([[0, 1, 2]], dtype=np.int32),
             com_local=None,
             is_fixture=True,
+            asset_id=None,
         ),
     }
     build_mock = Mock(return_value=sample)
@@ -448,8 +450,10 @@ def test_get_scene_meshes_privilege_validation_and_cache(loaded, monkeypatch):
     assert unpacked["meshes"]["banana"]["vertices"].dtype == np.float32
     assert unpacked["meshes"]["banana"]["faces"].dtype == np.int32
     assert unpacked["meshes"]["banana"]["com_local"].shape == (3,)
+    assert unpacked["meshes"]["banana"]["asset_id"] == "objects/ycb/banana.usd"
     assert unpacked["meshes"]["table"]["com_local"] is None
     assert unpacked["meshes"]["table"]["is_fixture"] is True
+    assert unpacked["meshes"]["table"]["asset_id"] is None
 
     monkeypatch.setitem(sys.modules, "robolab.core.world.world_state", SimpleNamespace(clear_world_cache=Mock()))
     svc.close_task()
@@ -502,6 +506,198 @@ def test_mesh_triangulation_decimation_and_com_helpers():
     assert sim_service._extract_com_local(SimpleNamespace(data=SimpleNamespace())) is None
     body_nan = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[np.nan, 0.0, 0.0]]], np.float32)))
     assert sim_service._extract_com_local(body_nan) is None
+
+
+def test_normalize_asset_id_paths_and_symlinks(tmp_path):
+    real_assets = tmp_path / "real_assets"
+    (real_assets / "scenes" / "marble").mkdir(parents=True)
+    (real_assets / "objects" / "ycb").mkdir(parents=True)
+    (real_assets / "objects" / "hot3d").mkdir(parents=True)
+    external_vomp = tmp_path / "external_vomp"
+    (external_vomp / "spatula_01").mkdir(parents=True)
+    (real_assets / "objects" / "vomp").symlink_to(external_vomp)
+
+    staged_assets = tmp_path / "staged" / "assets"
+    staged_assets.parent.mkdir(parents=True)
+    staged_assets.symlink_to(real_assets)
+
+    scene_path = staged_assets / "scenes" / "wire_shelf_mugs_plate_spatula.usda"
+    nested_scene = staged_assets / "scenes" / "marble" / "marble3.usda"
+
+    assert (
+        sim_service.normalize_asset_id("../objects/ycb/mug.usd", scene_usd_path=scene_path, assets_dir=staged_assets)
+        == "objects/ycb/mug.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            "../objects/vomp/spatula_01/spatula_01.usd", scene_usd_path=scene_path, assets_dir=staged_assets
+        )
+        == "objects/vomp/spatula_01/spatula_01.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            "../objects/hot3d/mug.usd",
+            scene_usd_path=real_assets / "scenes" / "wire_shelf_mugs_plate_spatula.usda",
+            assets_dir=staged_assets,
+        )
+        == "objects/hot3d/mug.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            "../../objects/ycb/banana.usd", scene_usd_path=nested_scene, assets_dir=staged_assets
+        )
+        == "objects/ycb/banana.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            "..\\fixtures//table_oak.usd", scene_usd_path=scene_path, assets_dir=staged_assets
+        )
+        == "fixtures/table_oak.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            str(real_assets / "objects" / "ycb" / "mug.usd"), assets_dir=staged_assets
+        )
+        == "objects/ycb/mug.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            f"file://{(real_assets / 'objects' / 'ycb' / 'mug.usd').as_posix()}", assets_dir=staged_assets
+        )
+        == "objects/ycb/mug.usd"
+    )
+    assert (
+        sim_service.normalize_asset_id(
+            "../objects/ycb/mug.usd", scene_usd_path="assets/scenes/wire_shelf.usda", assets_dir=staged_assets
+        )
+        == "objects/ycb/mug.usd"
+    )
+    assert sim_service.normalize_asset_id("objects/ycb/mug.usd") == "objects/ycb/mug.usd"
+    assert sim_service.normalize_asset_id("assets/objects/ycb/mug.usd") == "objects/ycb/mug.usd"
+
+    for invalid in (
+        None,
+        "",
+        "   ",
+        "../objects/ycb/",
+        "//cdn.example.com/mug.usd",
+        "https://omniverse-content-production.s3-us-west-2.amazonaws.com/small_KLT.usd",
+        "omniverse://localhost/Projects/mug.usd",
+        "../../../exe/src/exe/assets/usd/white_void.usd",
+        "/outside/assets/objects/ycb/mug.usd",
+    ):
+        assert sim_service.normalize_asset_id(invalid, scene_usd_path=scene_path, assets_dir=staged_assets) is None
+    assert sim_service.normalize_asset_id("../objects/ycb/mug.usd", scene_usd_path=None, assets_dir=staged_assets) is None
+
+
+def test_build_scene_meshes_extracts_canonical_asset_id_and_preserves_privilege_gate(loaded, monkeypatch, tmp_path):
+    assets_dir = tmp_path / "assets"
+    scene_path = assets_dir / "scenes" / "wire_shelf_mugs_plate_spatula.usda"
+    nested_layer = assets_dir / "scenes" / "marble" / "sub.usda"
+
+    payload_by_prim = {
+        "red_mug": ["../objects/ycb/mug.usd"],
+        "mug": ["../objects/hot3d/mug.usd"],
+        "mug_01": ["../objects/ycb/mug.usd"],
+        "spatula_01": ["../objects/vomp/spatula_01/spatula_01.usd"],
+        "nested_banana": ["../../objects/ycb/banana.usd"],
+        "table": ["../fixtures//table_oak.usd"],
+        "procedural_block": [],
+    }
+
+    def make_prim(name, layer_path=None):
+        if layer_path is None:
+            return SimpleNamespace(name=name)
+        spec = SimpleNamespace(
+            payloadList=SimpleNamespace(
+                prependedItems=[SimpleNamespace(assetPath=p) for p in payload_by_prim[name]]
+            ),
+            layer=SimpleNamespace(realPath=str(layer_path), identifier=str(layer_path)),
+        )
+        return SimpleNamespace(name=name, GetPrimStack=lambda: [spec])
+
+    prims = {
+        name: make_prim(name, nested_layer if name == "nested_banana" else None)
+        for name in payload_by_prim
+    }
+
+    get_prim_payload = Mock(side_effect=lambda prim, as_string=True: list(payload_by_prim[prim.name]))
+    monkeypatch.setitem(sys.modules, "robolab.core.utils.usd_utils", SimpleNamespace(get_prim_payload=get_prim_payload))
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.eval.gt_state",
+        SimpleNamespace(GroundTruthStateExporter=SimpleNamespace(FIXTURE_NAMES={"table"})),
+    )
+
+    body_with_com = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[0.01, 0.02, 0.03]]], np.float32)))
+    world = SimpleNamespace(
+        entities=dict(prims),
+        objects={k: body_with_com for k in ("red_mug", "mug", "mug_01", "spatula_01", "nested_banana", "procedural_block")},
+        extras={"table": object()},
+        _get_prim=lambda name, env_id=0: prims[name],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.core.world.world_state",
+        SimpleNamespace(get_world=lambda env: world, clear_world_cache=Mock()),
+    )
+    monkeypatch.setattr(sys.modules.get("robolab.constants") or importlib.import_module("robolab.constants"), "ASSET_DIR", str(assets_dir))
+
+    svc = loaded
+    svc.privileged = False
+    svc.cfg = SimpleNamespace(
+        contact_object_list=["robot", *payload_by_prim.keys()],
+        scene=SimpleNamespace(scene=SimpleNamespace(spawn=SimpleNamespace(usd_path=str(scene_path)))),
+    )
+    svc._extract_prim_mesh = Mock(
+        return_value=(
+            np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+            np.array([[0, 1, 2]], dtype=np.int32),
+        )
+    )
+
+    assert rpc(svc, "get_scene_meshes")["error"]["code"] == "PRIVILEGED_DISABLED"
+    assert rpc(svc, "reset")["ok"] is True
+    state = rpc(svc, "get_state")["data"]
+    assert "privileged" not in state
+    assert "asset_id" not in json.dumps(state, default=str)
+
+    svc.privileged = True
+    resp = rpc(svc, "get_scene_meshes")
+    assert resp["ok"] is True
+    meshes = resp["data"]["meshes"]
+    assert set(meshes) == set(payload_by_prim)
+    assert meshes["red_mug"]["asset_id"] == "objects/ycb/mug.usd"
+    assert meshes["mug"]["asset_id"] == "objects/hot3d/mug.usd"
+    assert meshes["mug_01"]["asset_id"] == "objects/ycb/mug.usd"
+    assert meshes["spatula_01"]["asset_id"] == "objects/vomp/spatula_01/spatula_01.usd"
+    assert meshes["nested_banana"]["asset_id"] == "objects/ycb/banana.usd"
+    assert meshes["table"]["asset_id"] == "fixtures/table_oak.usd"
+    assert meshes["procedural_block"]["asset_id"] is None
+
+    for name, entry in meshes.items():
+        assert set(entry) == {"vertices", "faces", "com_local", "is_fixture", "asset_id"}
+        assert entry["vertices"].dtype == np.float32
+        assert entry["faces"].dtype == np.int32
+        assert entry["is_fixture"] is (name == "table")
+        if name == "table":
+            assert entry["com_local"] is None
+        else:
+            np.testing.assert_allclose(entry["com_local"], [0.01, 0.02, 0.03], atol=1e-6)
+
+    assert get_prim_payload.call_count == len(payload_by_prim)
+    cached_resp = rpc(svc, "get_scene_meshes")
+    assert cached_resp["ok"] is True
+    assert get_prim_payload.call_count == len(payload_by_prim)
+    assert cached_resp["data"]["meshes"]["red_mug"]["asset_id"] == "objects/ycb/mug.usd"
+
+    assert sim_service.extract_prim_asset_id(None, scene_usd_path=scene_path, assets_dir=assets_dir) is None
+    mock_prim = Mock()
+    get_prim_payload.side_effect = lambda prim, as_string=True: ["", "  ", "../objects/ycb/mug.usd"]
+    assert (
+        sim_service.extract_prim_asset_id(mock_prim, scene_usd_path=scene_path, assets_dir=assets_dir)
+        == "objects/ycb/mug.usd"
+    )
 
 
 def test_depth_flags_are_unprivileged_booleans(loaded):
