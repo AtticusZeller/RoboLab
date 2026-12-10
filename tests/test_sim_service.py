@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from websockets.sync.client import connect
 
-from robolab.eval import sim_service
+from robolab.eval import grasp_annotations, sim_service
 from robolab.eval.adapters import (
     CAMERA_CONVENTIONS,
     DroidRobotAdapter,
@@ -660,7 +660,9 @@ def test_build_scene_meshes_extracts_canonical_asset_id_and_preserves_privilege_
     assert rpc(svc, "reset")["ok"] is True
     state = rpc(svc, "get_state")["data"]
     assert "privileged" not in state
-    assert "asset_id" not in json.dumps(state, default=str)
+    state_json = json.dumps(state, default=str)
+    assert "asset_id" not in state_json
+    assert "local_grasps" not in state_json
 
     svc.privileged = True
     resp = rpc(svc, "get_scene_meshes")
@@ -676,10 +678,11 @@ def test_build_scene_meshes_extracts_canonical_asset_id_and_preserves_privilege_
     assert meshes["procedural_block"]["asset_id"] is None
 
     for name, entry in meshes.items():
-        assert set(entry) == {"vertices", "faces", "com_local", "is_fixture", "asset_id"}
+        assert set(entry) == {"vertices", "faces", "com_local", "is_fixture", "asset_id", "local_grasps"}
         assert entry["vertices"].dtype == np.float32
         assert entry["faces"].dtype == np.int32
         assert entry["is_fixture"] is (name == "table")
+        assert entry["local_grasps"] == []
         if name == "table":
             assert entry["com_local"] is None
         else:
@@ -1485,3 +1488,547 @@ def test_sim_v1_get_state_fixture_schema_and_convention_variants():
         r_variant = _camera_rotmat_to_ros(v_ci["quat_wxyz"], v_ci["convention"])
         r_base = _camera_rotmat_to_ros(b_ci["quat_wxyz"], b_ci["convention"])
         np.testing.assert_allclose(r_variant, r_base, atol=1e-5)
+
+
+def test_grasp_annotations_schema_templates_and_normalization(tmp_path):
+    yaml_text = """
+schema_version: 1
+templates:
+  basic_block_47mm:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [0.0, 1.0, 0.0]
+        width_m: 0.047
+        score: 0.9
+        tags: ["top", "y_axis"]
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.047
+        pregrasp_offset_m: 0.09
+        score: 1.0
+        symmetric_180: true
+        tags: ["top", "x_axis"]
+assets:
+  objects/basic/red_block.usd:
+    template: basic_block_47mm
+  objects/basic/blue_block.usd:
+    template: basic_block_47mm
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.01]
+        approach_dir_local: [0.7071, 0.0, -0.7071]
+        closing_axis_local: [0.0, 1.0, 0.0]
+        width_m: 0.047
+        score: 0.95
+        symmetric_180: false
+        tags: ["angled"]
+  objects/ycb/mug.usd:
+    grasps:
+      - grasp_point_local: [0.04, 0.0, 0.03]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.014
+"""
+    ann_file = tmp_path / "grasp_annotations.yaml"
+    ann_file.write_text(yaml_text, encoding="utf-8")
+
+    lib = grasp_annotations.load_grasp_annotations(ann_file)
+    assert len(lib) == 3
+    assert "objects/basic/red_block.usd" in lib
+    assert "objects/ycb/unknown.usd" not in lib
+
+    red = lib.get_local_grasps("objects/basic/red_block.usd")
+    assert [g["score"] for g in red] == [1.0, 0.9]
+    assert red[0]["pregrasp_offset_m"] == pytest.approx(0.09)
+    assert red[1]["pregrasp_offset_m"] == pytest.approx(grasp_annotations.DEFAULT_PREGRASP_OFFSET_M)
+    assert red[0]["tags"] == ["top", "x_axis"]
+
+    blue = lib.get_local_grasps("objects/basic/blue_block.usd")
+    assert [g["score"] for g in blue] == [1.0, 0.95, 0.9]
+    angled = blue[1]
+    assert angled["symmetric_180"] is False
+    approach = np.asarray(angled["approach_dir_local"], dtype=np.float64)
+    closing = np.asarray(angled["closing_axis_local"], dtype=np.float64)
+    np.testing.assert_allclose(np.linalg.norm(approach), 1.0, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(closing), 1.0, atol=1e-12)
+    assert abs(float(np.dot(approach, closing))) < 1e-12
+
+    mug = lib.get_local_grasps("objects/ycb/mug.usd")
+    assert len(mug) == 1
+    assert mug[0]["pregrasp_offset_m"] == pytest.approx(0.08)
+    assert mug[0]["score"] == pytest.approx(1.0)
+    assert mug[0]["symmetric_180"] is True
+    assert mug[0]["tags"] == []
+
+    mug[0]["grasp_point_local"][0] = 999.0
+    mug[0]["tags"].append("mutated")
+    fresh = lib.get_local_grasps("objects/ycb/mug.usd")
+    assert fresh[0]["grasp_point_local"][0] == pytest.approx(0.04)
+    assert fresh[0]["tags"] == []
+
+    assert lib.get_local_grasps(None) == []
+    assert lib.get_local_grasps("") == []
+    assert lib.get_local_grasps("objects/unannotated.usd") == []
+
+    missing = tmp_path / "does_not_exist.yaml"
+    with pytest.raises(FileNotFoundError):
+        grasp_annotations.load_grasp_annotations(missing)
+    empty = grasp_annotations.load_grasp_annotations(missing, allow_missing=True)
+    assert len(empty) == 0
+    assert empty.get_local_grasps("objects/ycb/mug.usd") == []
+
+
+@pytest.mark.parametrize(
+    "raw_doc",
+    [
+        {"schema_version": 2, "assets": {}},
+        {"schema_version": True, "assets": {}},
+        {"schema_version": 1, "extra_root": {}},
+        {"schema_version": 1, "templates": {"t": {"grasps": []}}},
+        {"schema_version": 1, "assets": {"assets/objects/ycb/mug.usd": {"grasps": []}}},
+        {"schema_version": 1, "assets": {"../objects/ycb/mug.usd": {"grasps": []}}},
+        {"schema_version": 1, "assets": {"objects\\ycb\\mug.usd": {"grasps": []}}},
+        {"schema_version": 1, "assets": {"objects/ycb/mug.usd": {}}},
+        {"schema_version": 1, "assets": {"objects/ycb/mug.usd": {"template": "missing"}}},
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                            "unexpected_key": 1,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [float("nan"), 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -2.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [0.99995, 0.0, -0.01],
+                            "width_m": 0.02,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.0,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": True,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                            "pregrasp_offset_m": -0.01,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                            "symmetric_180": 1,
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "schema_version": 1,
+            "assets": {
+                "objects/ycb/mug.usd": {
+                    "grasps": [
+                        {
+                            "grasp_point_local": [0.0, 0.0, 0.0],
+                            "approach_dir_local": [0.0, 0.0, -1.0],
+                            "closing_axis_local": [1.0, 0.0, 0.0],
+                            "width_m": 0.02,
+                            "tags": [" ok "],
+                        }
+                    ]
+                }
+            },
+        },
+    ],
+)
+def test_grasp_annotations_rejects_invalid_entries(raw_doc):
+    with pytest.raises(ValueError):
+        grasp_annotations.parse_grasp_annotations(raw_doc)
+
+
+def test_grasp_annotations_rejects_duplicate_yaml_keys(tmp_path):
+    dup_file = tmp_path / "dup.yaml"
+    dup_file.write_text(
+        """
+schema_version: 1
+assets:
+  objects/ycb/mug.usd:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.02
+  objects/ycb/mug.usd:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.03
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate YAML key"):
+        grasp_annotations.load_grasp_annotations(dup_file)
+
+
+def test_build_scene_meshes_attaches_local_grasps_and_msgpack_roundtrip(loaded, monkeypatch, tmp_path):
+    assets_dir = tmp_path / "assets"
+    ann_path = assets_dir / "objects" / "grasp_annotations.yaml"
+    ann_path.parent.mkdir(parents=True)
+    ann_path.write_text(
+        """
+schema_version: 1
+templates:
+  basic_block_47mm:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.047
+        pregrasp_offset_m: 0.08
+        score: 1.0
+        symmetric_180: true
+        tags: ["top", "x_axis"]
+assets:
+  objects/basic/red_block.usd:
+    template: basic_block_47mm
+  objects/basic/blue_block.usd:
+    template: basic_block_47mm
+  objects/ycb/mug.usd:
+    grasps:
+      - grasp_point_local: [0.04, 0.0, 0.03]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.015
+        pregrasp_offset_m: 0.08
+        score: 0.8
+        symmetric_180: true
+        tags: ["rim", "top"]
+      - grasp_point_local: [-0.04, 0.0, -0.02]
+        approach_dir_local: [0.0, 0.0, 1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.015
+        pregrasp_offset_m: 0.08
+        score: 0.95
+        symmetric_180: true
+        tags: ["inverted_rim"]
+""",
+        encoding="utf-8",
+    )
+
+    scene_path = assets_dir / "scenes" / "test_scene.usda"
+    payload_by_prim = {
+        "red_mug": ["../objects/ycb/mug.usd"],
+        "mug_01": ["../objects/ycb/mug.usd"],
+        "red_block": ["../objects/basic/red_block.usd"],
+        "blue_block": ["../objects/basic/blue_block.usd"],
+        "banana": ["../objects/ycb/banana.usd"],
+        "table": ["../fixtures/table_oak.usd"],
+    }
+    prims = {name: SimpleNamespace(name=name) for name in payload_by_prim}
+    get_prim_payload = Mock(side_effect=lambda prim, as_string=True: list(payload_by_prim[prim.name]))
+    monkeypatch.setitem(sys.modules, "robolab.core.utils.usd_utils", SimpleNamespace(get_prim_payload=get_prim_payload))
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.eval.gt_state",
+        SimpleNamespace(GroundTruthStateExporter=SimpleNamespace(FIXTURE_NAMES={"table"})),
+    )
+    body = SimpleNamespace(data=SimpleNamespace(body_com_pos_b=np.array([[[0.0, 0.0, 0.0]]], np.float32)))
+    world = SimpleNamespace(
+        entities=dict(prims),
+        objects={k: body for k in payload_by_prim if k != "table"},
+        extras={"table": object()},
+        _get_prim=lambda name, env_id=0: prims[name],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "robolab.core.world.world_state",
+        SimpleNamespace(get_world=lambda env: world, clear_world_cache=Mock()),
+    )
+    monkeypatch.setattr(
+        sys.modules.get("robolab.constants") or importlib.import_module("robolab.constants"),
+        "ASSET_DIR",
+        str(assets_dir),
+    )
+
+    svc = loaded
+    svc.privileged = False
+    svc.cfg = SimpleNamespace(
+        contact_object_list=["robot", *payload_by_prim.keys()],
+        scene=SimpleNamespace(scene=SimpleNamespace(spawn=SimpleNamespace(usd_path=str(scene_path)))),
+    )
+    svc._extract_prim_mesh = Mock(
+        return_value=(
+            np.array([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.0, 0.05, 0.0]], dtype=np.float32),
+            np.array([[0, 1, 2]], dtype=np.int32),
+        )
+    )
+
+    assert rpc(svc, "get_scene_meshes")["error"]["code"] == "PRIVILEGED_DISABLED"
+    assert rpc(svc, "reset")["ok"] is True
+    state_blob = json.dumps(rpc(svc, "get_state")["data"], default=str)
+    assert "local_grasps" not in state_blob and "asset_id" not in state_blob
+
+    svc.privileged = True
+    resp = rpc(svc, "get_scene_meshes")
+    assert resp["ok"] is True
+
+    codec = MsgPackNumpy()
+    unpacked = codec.unpack(codec.pack(resp["data"]))
+    meshes = unpacked["meshes"]
+
+    assert [g["score"] for g in meshes["red_mug"]["local_grasps"]] == [0.95, 0.8]
+    assert meshes["mug_01"]["local_grasps"] == meshes["red_mug"]["local_grasps"]
+    assert meshes["red_block"]["local_grasps"] == meshes["blue_block"]["local_grasps"]
+    assert len(meshes["red_block"]["local_grasps"]) == 1
+    assert meshes["red_block"]["local_grasps"][0]["tags"] == ["top", "x_axis"]
+    assert meshes["banana"]["local_grasps"] == []
+    assert meshes["table"]["local_grasps"] == []
+    json.dumps(meshes["red_mug"]["local_grasps"])
+
+    assert rpc(svc, "get_scene_meshes")["data"]["meshes"] is resp["data"]["meshes"]
+    svc.close_task()
+    assert svc._mesh_cache == {}
+    assert svc._grasp_library_cache == {}
+
+
+def test_validate_grasp_annotations_cli_check_and_render(tmp_path):
+    script_path = Path(sim_service.__file__).resolve().parents[2] / "scripts" / "validate_grasp_annotations.py"
+    spec = importlib.util.spec_from_file_location("validate_grasp_annotations", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    half = 0.0235
+    corners = np.array(
+        [[x, y, z] for x in (-half, half) for y in (-half, half) for z in (-half, half)],
+        dtype=np.float32,
+    )
+    meshes_dir = tmp_path / "meshes"
+    mod.save_mesh_npz(
+        meshes_dir / f"{mod.asset_id_to_stem('objects/basic/red_block.usd')}.npz",
+        asset_id="objects/basic/red_block.usd",
+        vertices=corners,
+        faces=sim_service.BOX_FACES,
+        com_local=np.zeros(3, dtype=np.float32),
+    )
+
+    ann_path = tmp_path / "grasp_annotations.yaml"
+    ann_path.write_text(
+        """
+schema_version: 1
+assets:
+  objects/basic/red_block.usd:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.047
+        pregrasp_offset_m: 0.08
+        score: 1.0
+        symmetric_180: true
+        tags: ["top", "x_axis"]
+""",
+        encoding="utf-8",
+    )
+
+    assert mod.main(["check", "--annotations", str(ann_path), "--meshes-dir", str(meshes_dir), "--strict-geometry"]) == 0
+
+    out_dir = tmp_path / "renders"
+    assert (
+        mod.main(["render", "--annotations", str(ann_path), "--meshes-dir", str(meshes_dir), "--out-dir", str(out_dir)])
+        == 0
+    )
+    png_path = out_dir / "objects__basic__red_block.png"
+    assert png_path.exists() and png_path.stat().st_size > 1000
+
+
+def test_transform_local_grasps_and_override_paths(loaded, monkeypatch, tmp_path):
+    grasp = grasp_annotations.LocalGrasp(
+        grasp_point_local=(0.04, 0.0, 0.03),
+        approach_dir_local=(0.0, 0.0, -1.0),
+        closing_axis_local=(1.0, 0.0, 0.0),
+        width_m=0.012,
+        pregrasp_offset_m=0.08,
+        score=0.95,
+        symmetric_180=True,
+        tags=("rim", "top"),
+    )
+
+    mat_shift_rot_scale = np.array(
+        [
+            [0.0, -0.5, 0.0, 0.00513],
+            [0.5, 0.0, 0.0, 0.01246],
+            [0.0, 0.0, 0.5, -0.00527],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    transformed = grasp_annotations.transform_local_grasp(grasp, mat_shift_rot_scale)
+    np.testing.assert_allclose(transformed.grasp_point_local, [0.00513, 0.03246, 0.00973], atol=1e-6)
+    np.testing.assert_allclose(transformed.approach_dir_local, [0.0, 0.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(transformed.closing_axis_local, [0.0, 1.0, 0.0], atol=1e-12)
+    assert transformed.width_m == pytest.approx(0.006)
+    assert transformed.pregrasp_offset_m == pytest.approx(0.08)
+    assert transformed.tags == ("rim", "top")
+
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text(
+        """
+schema_version: 1
+assets:
+  objects/ycb/banana.usd:
+    grasps:
+      - grasp_point_local: [0.0, 0.0, 0.0]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.038
+        tags: ["custom"]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(grasp_annotations.GRASP_ANNOTATIONS_ENV_VAR, str(custom_yaml))
+    svc_env = SimService(privileged=True)
+    lib_env = svc_env._get_grasp_library(tmp_path / "unused_assets")
+    assert lib_env.get_local_grasps("objects/ycb/banana.usd")[0]["tags"] == ["custom"]
+
+    missing_yaml = tmp_path / "missing.yaml"
+    svc_explicit = SimService(privileged=True, grasp_annotations_path=missing_yaml)
+    with pytest.raises(FileNotFoundError):
+        svc_explicit._get_grasp_library(tmp_path / "unused_assets")
+
+
+def test_repo_grasp_annotations_yaml_covers_benchmark_assets():
+    repo_root = Path(sim_service.__file__).resolve().parents[2]
+    ann_path = repo_root / "assets" / "objects" / "grasp_annotations.yaml"
+    lib = grasp_annotations.load_grasp_annotations(ann_path)
+
+    expected_assets = {
+        "objects/ycb/banana.usd",
+        "objects/basic/red_block.usd",
+        "objects/basic/blue_block.usd",
+        "objects/basic/green_block.usd",
+        "objects/basic/yellow_block.usd",
+        "objects/hot3d/ceramic_mug.usd",
+        "objects/hot3d/mug.usd",
+        "objects/ycb/mug.usd",
+        "objects/vomp/spatula_01/spatula_01.usd",
+        "objects/vomp/spoon_big/spoon_big.usd",
+        "objects/ycb/mustard.usd",
+        "objects/ycb/sugar_box.usd",
+        "objects/ycb/cheez_it.usd",
+    }
+    assert expected_assets <= set(lib.asset_ids())
+    assert "basic_block_47mm" in lib.templates
+
+    block_grasps = lib.get_local_grasps("objects/basic/red_block.usd")
+    for color in ("blue", "green", "yellow"):
+        assert lib.get_local_grasps(f"objects/basic/{color}_block.usd") == block_grasps
+
+    for asset_id in expected_assets:
+        grasps = lib.get_local_grasps(asset_id)
+        assert len(grasps) >= 5, f"{asset_id} should have multiple grasp candidates"
+        for grasp in grasps:
+            assert 0.0 < grasp["width_m"] < 0.080
+            assert grasp["pregrasp_offset_m"] > 0.0
+            a = np.asarray(grasp["approach_dir_local"], dtype=np.float64)
+            c = np.asarray(grasp["closing_axis_local"], dtype=np.float64)
+            np.testing.assert_allclose(np.linalg.norm(a), 1.0, atol=1e-9)
+            np.testing.assert_allclose(np.linalg.norm(c), 1.0, atol=1e-9)
+            assert abs(float(np.dot(a, c))) < 1e-9
+
+    ycb_mug_tags = {tag for g in lib.get_local_grasps("objects/ycb/mug.usd") for tag in g["tags"]}
+    assert {"rim", "handle", "inverted_handle", "inverted_rim"} <= ycb_mug_tags
+    assert "handle" in {tag for g in lib.get_local_grasps("objects/vomp/spatula_01/spatula_01.usd") for tag in g["tags"]}
+    assert "handle" in {tag for g in lib.get_local_grasps("objects/vomp/spoon_big/spoon_big.usd") for tag in g["tags"]}

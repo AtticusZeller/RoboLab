@@ -5,6 +5,7 @@
 
 import inspect
 import logging
+import os
 import re
 import threading
 from concurrent.futures import Future
@@ -16,13 +17,20 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from robolab.eval.adapters import get_robot_adapter
+from robolab.eval.grasp_annotations import (
+    GRASP_ANNOTATIONS_ENV_VAR,
+    default_grasp_annotations_path,
+    load_grasp_annotations,
+)
 from robolab.eval.scene_meshes import (
     BOX_FACES as BOX_FACES,
 )
 from robolab.eval.scene_meshes import (
     DEFAULT_MAX_FACES,
     _extract_com_local,
+    build_scene_mesh_entry,
     extract_prim_asset_id,
+    extract_prim_asset_transform,
     extract_prim_mesh,
 )
 from robolab.eval.scene_meshes import (
@@ -94,16 +102,18 @@ def _seed(value):
 
 
 class SimService:
-    def __init__(self, device="cuda:0", privileged=False, robot="droid"):
+    def __init__(self, device="cuda:0", privileged=False, robot="droid", grasp_annotations_path=None):
         self.device = device
         self.privileged = privileged
         self.adapter = get_robot_adapter(robot)
+        self._grasp_annotations_path = grasp_annotations_path
         self.task = self.env = self.raw_obs = self.cfg = self.gt = None
         self.seed = 0
         self.init_pose_noise = 0.0
         self.init_pose_yaw_deg = None
         self.include_depth = False
         self._mesh_cache = {}
+        self._grasp_library_cache = {}
         self.writers = {}
 
     def handshake(self):
@@ -541,6 +551,26 @@ class SimService:
     def _extract_prim_asset_id(prim, scene_usd_path=None, assets_dir=None):
         return extract_prim_asset_id(prim, scene_usd_path=scene_usd_path, assets_dir=assets_dir)
 
+    @staticmethod
+    def _extract_prim_asset_transform(prim, asset_id=None, assets_dir=None):
+        return extract_prim_asset_transform(prim, asset_id=asset_id, assets_dir=assets_dir)
+
+    def _get_grasp_library(self, assets_dir):
+        explicit_path = self._grasp_annotations_path
+        if explicit_path is None:
+            env_path = os.environ.get(GRASP_ANNOTATIONS_ENV_VAR, "").strip()
+            explicit_path = env_path or None
+        if explicit_path is not None:
+            path = Path(explicit_path)
+            allow_missing = False
+        else:
+            path = default_grasp_annotations_path(assets_dir)
+            allow_missing = True
+        cache_key = (str(path), allow_missing)
+        if cache_key not in self._grasp_library_cache:
+            self._grasp_library_cache[cache_key] = load_grasp_annotations(path, allow_missing=allow_missing)
+        return self._grasp_library_cache[cache_key]
+
     def _build_scene_meshes(self, max_faces):
         from robolab import constants
         from robolab.core.world.world_state import get_world
@@ -551,6 +581,7 @@ class SimService:
         names = [n for n in self.cfg.contact_object_list if n != "robot" and n in world.entities]
         scene_cfg = getattr(getattr(self.cfg, "scene", None), "scene", None)
         scene_usd_path = getattr(getattr(scene_cfg, "spawn", None), "usd_path", None)
+        grasp_library = self._get_grasp_library(constants.ASSET_DIR)
         meshes = {}
         for name in names:
             prim = world._get_prim(name, env_id=0)
@@ -560,12 +591,19 @@ class SimService:
             asset_id = self._extract_prim_asset_id(
                 prim, scene_usd_path=scene_usd_path, assets_dir=constants.ASSET_DIR
             )
-            meshes[name] = dict(
+            asset_transform = (
+                self._extract_prim_asset_transform(prim, asset_id=asset_id, assets_dir=constants.ASSET_DIR)
+                if asset_id in grasp_library
+                else None
+            )
+            meshes[name] = build_scene_mesh_entry(
                 vertices=vertices,
                 faces=faces,
                 com_local=com_local,
-                is_fixture=bool(is_fixture),
+                is_fixture=is_fixture,
                 asset_id=asset_id,
+                grasp_library=grasp_library,
+                asset_transform=asset_transform,
             )
         return meshes
 
@@ -647,6 +685,7 @@ class SimService:
                 self.init_pose_yaw_deg = None
                 self.include_depth = False
                 self._mesh_cache.clear()
+                self._grasp_library_cache.clear()
         return {}
 
 
