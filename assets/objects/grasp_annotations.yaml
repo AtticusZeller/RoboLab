@@ -472,7 +472,7 @@ assets:
 
   objects/ycb/sugar_box.usd:
     grasps:
-      - grasp_point_local: [-0.003, 0.001, 0.068]
+      - grasp_point_local: [-0.002, 0.001, 0.046]
         approach_dir_local: [0.0, 0.0, -1.0]
         closing_axis_local: [1.0, 0.0, 0.0]
         width_m: 0.043
@@ -480,12 +480,28 @@ assets:
         score: 1.0
         symmetric_180: true
         tags: ["body", "top"]
+      - grasp_point_local: [-0.001, 0.020, 0.046]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.043
+        pregrasp_offset_m: 0.08
+        score: 0.96
+        symmetric_180: true
+        tags: ["body", "top"]
+      - grasp_point_local: [-0.002, -0.020, 0.046]
+        approach_dir_local: [0.0, 0.0, -1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.043
+        pregrasp_offset_m: 0.08
+        score: 0.96
+        symmetric_180: true
+        tags: ["body", "top"]
       - grasp_point_local: [0.0, 0.024, 0.0]
         approach_dir_local: [0.0, -1.0, 0.0]
         closing_axis_local: [1.0, 0.0, 0.0]
         width_m: 0.046
         pregrasp_offset_m: 0.08
-        score: 0.92
+        score: 0.90
         symmetric_180: true
         tags: ["body", "side"]
       - grasp_point_local: [0.0, -0.024, 0.0]
@@ -493,7 +509,7 @@ assets:
         closing_axis_local: [1.0, 0.0, 0.0]
         width_m: 0.046
         pregrasp_offset_m: 0.08
-        score: 0.92
+        score: 0.90
         symmetric_180: true
         tags: ["body", "side"]
       - grasp_point_local: [-0.002, 0.024, 0.040]
@@ -501,7 +517,7 @@ assets:
         closing_axis_local: [1.0, 0.0, 0.0]
         width_m: 0.044
         pregrasp_offset_m: 0.08
-        score: 0.88
+        score: 0.86
         symmetric_180: true
         tags: ["body", "side"]
       - grasp_point_local: [-0.002, -0.024, 0.040]
@@ -509,9 +525,17 @@ assets:
         closing_axis_local: [1.0, 0.0, 0.0]
         width_m: 0.044
         pregrasp_offset_m: 0.08
-        score: 0.88
+        score: 0.86
         symmetric_180: true
         tags: ["body", "side"]
+      - grasp_point_local: [0.002, -0.001, -0.046]
+        approach_dir_local: [0.0, 0.0, 1.0]
+        closing_axis_local: [1.0, 0.0, 0.0]
+        width_m: 0.047
+        pregrasp_offset_m: 0.08
+        score: 0.75
+        symmetric_180: true
+        tags: ["body", "inverted"]
 
   objects/ycb/cheez_it.usd:
     grasps:
