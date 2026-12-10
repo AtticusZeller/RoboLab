@@ -13,21 +13,18 @@ from urllib.parse import unquote, urlparse
 
 import numpy as np
 
+from robolab.eval.grasp_annotations import (
+    GraspAnnotationLibrary,
+    resolve_prim_grasp_transform,
+    transform_local_grasps,
+)
+
 DEFAULT_MAX_FACES = 4000
 BOX_FACES = np.array(
     [
-        [0, 2, 3],
-        [0, 3, 1],
-        [4, 5, 7],
-        [4, 7, 6],
-        [0, 1, 5],
-        [0, 5, 4],
-        [2, 6, 7],
-        [2, 7, 3],
-        [0, 4, 6],
-        [0, 6, 2],
-        [1, 3, 7],
-        [1, 7, 5],
+        [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6],
+        [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3],
+        [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
     ],
     dtype=np.int32,
 )
@@ -385,3 +382,34 @@ def extract_prim_asset_id(
         anchor_path = _payload_layer_path(prim, raw_payload) or scene_usd_path
         return normalize_asset_id(raw_payload, scene_usd_path=anchor_path, assets_dir=resolved_assets_dir)
     return None
+
+
+def extract_prim_asset_transform(
+    prim: Any,
+    asset_id: str | None = None,
+    assets_dir: str | Path | None = None,
+) -> np.ndarray | None:
+    return resolve_prim_grasp_transform(prim, asset_id=asset_id, assets_dir=assets_dir)
+
+
+def build_scene_mesh_entry(
+    *,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    com_local: np.ndarray | None,
+    is_fixture: bool,
+    asset_id: str | None,
+    grasp_library: GraspAnnotationLibrary | None = None,
+    asset_transform: np.ndarray | None = None,
+) -> dict[str, Any]:
+    grasps = grasp_library.get_grasps(asset_id) if grasp_library is not None else ()
+    if grasps and asset_transform is not None:
+        grasps = transform_local_grasps(grasps, asset_transform)
+    return {
+        "vertices": vertices,
+        "faces": faces,
+        "com_local": com_local,
+        "is_fixture": bool(is_fixture),
+        "asset_id": asset_id,
+        "local_grasps": [grasp.to_dict() for grasp in grasps],
+    }
