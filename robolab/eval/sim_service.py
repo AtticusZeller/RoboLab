@@ -22,6 +22,7 @@ from robolab.eval.grasp_annotations import (
     default_grasp_annotations_path,
     load_grasp_annotations,
 )
+from robolab.eval.physics_trace import PhysicsTrace
 from robolab.eval.scene_meshes import (
     BOX_FACES as BOX_FACES,
 )
@@ -102,11 +103,15 @@ def _seed(value):
 
 
 class SimService:
-    def __init__(self, device="cuda:0", privileged=False, robot="droid", grasp_annotations_path=None):
+    def __init__(
+        self, device="cuda:0", privileged=False, robot="droid", grasp_annotations_path=None, physics_trace_dir=None
+    ):
         self.device = device
         self.privileged = privileged
         self.adapter = get_robot_adapter(robot)
         self._grasp_annotations_path = grasp_annotations_path
+        self._physics_trace_dir = physics_trace_dir
+        self._trace = None
         self.task = self.env = self.raw_obs = self.cfg = self.gt = None
         self.seed = 0
         self.init_pose_noise = 0.0
@@ -352,6 +357,10 @@ class SimService:
             recorder.set_hdf5_file(f"run_{run_idx}.hdf5")
             recorder.set_episode_index(0)
         self.steps = 0
+        if self._physics_trace_dir is not None:
+            self._trace = PhysicsTrace.start(self.env, self.cfg, self.task, self.seed, self.run_idx, self.adapter)
+            if self._trace is not None:
+                self._trace.sample(0, self.raw_obs)
         self.success = self.terminated = self.truncated = False
         self.gt = None
         self.video_paths = {}
@@ -452,6 +461,8 @@ class SimService:
                 break
             self.raw_obs, term, trunc = self._advance(action)
             self.steps += 1
+            if self._trace is not None:
+                self._trace.sample(self.steps, self.raw_obs, action, term, trunc)
             self._write_frames()
             self.terminated |= term
             self.truncated |= trunc
@@ -668,9 +679,18 @@ class SimService:
             self._release_videos()
         self._summarize(include_subtask)
         self.raw_obs = self.gt = None
+        trace, self._trace = self._trace, None
+        if self._physics_trace_dir is not None and trace is None:
+            LOG.warning("Could not initialize episode physics trace")
+        if trace is not None and (identifier := trace.seal(self._physics_trace_dir, self.root)):
+            data["physics_trace_id"] = identifier
         return data
 
+    def close(self):
+        self.close_task()
+
     def close_task(self):
+        self._trace = None
         if self.env is not None:
             from robolab.core.world.world_state import clear_world_cache
 
@@ -736,4 +756,4 @@ def serve_sim(service, host, port, is_running):
                 server.shutdown()
                 thread.join()
     finally:
-        service.close_task()
+        service.close()
