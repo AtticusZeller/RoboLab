@@ -13,12 +13,17 @@ path = "robolab.eval.sim_service"
 depends_on = [
     "robolab.eval.adapters",
     "robolab.eval.grasp_annotations",
+    "robolab.eval.physics_trace",
     "robolab.eval.scene_meshes",
     "robolab.eval.websocket_transport",
 ]
 
 [[modules]]
 path = "robolab.eval.grasp_annotations"
+depends_on = []
+
+[[modules]]
+path = "robolab.eval.physics_trace"
 depends_on = []
 
 [[modules]]

@@ -2032,3 +2032,189 @@ def test_repo_grasp_annotations_yaml_covers_benchmark_assets():
     assert {"rim", "handle", "inverted_handle", "inverted_rim"} <= ycb_mug_tags
     assert "handle" in {tag for g in lib.get_local_grasps("objects/vomp/spatula_01/spatula_01.usd") for tag in g["tags"]}
     assert "handle" in {tag for g in lib.get_local_grasps("objects/vomp/spoon_big/spoon_big.usd") for tag in g["tags"]}
+
+
+@pytest.fixture
+def trace_service(loaded, tmp_path):
+    svc = loaded
+    svc._physics_trace_dir = tmp_path / "private-evidence"
+    svc.directory = svc.root = tmp_path / "public"
+    svc.cfg = SimpleNamespace(
+        scene=SimpleNamespace(scene=SimpleNamespace(spawn=SimpleNamespace(usd_path="scene.usda"))),
+        contact_object_list=[],
+        contact_gripper={},
+    )
+    frames = SimpleNamespace(
+        target_frame_names=["eef_frame"],
+        target_pos_w=np.zeros((1, 1, 3), np.float32),
+        target_quat_w=np.array([[[1, 0, 0, 0]]], np.float32),
+    )
+    svc.env.scene = SimpleNamespace(
+        rigid_objects={},
+        env_origins=np.zeros((1, 3), np.float32),
+        sensors={"frames": SimpleNamespace(data=frames)},
+    )
+    svc.env.episode_length_buf = np.zeros(1, np.int64)
+    svc.env.reset.return_value[0]["proprio_obs"]["gripper_pos"] = np.array([[0.25]], np.float32)
+    return svc
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("privileged", [False, True])
+@pytest.mark.parametrize("record", [False, True])
+def test_physics_trace_rpc_isolation(trace_service, enabled, privileged, record, caplog, monkeypatch):
+    svc = trace_service
+    private = svc._physics_trace_dir
+    if not enabled:
+        svc._physics_trace_dir = None
+        monkeypatch.setattr(sim_service.PhysicsTrace, "start", lambda *args: pytest.fail("disabled trace"))
+    svc.privileged = privileged
+    svc.record = record
+    svc._build_scene_meshes = Mock(return_value={})
+    assert svc.handshake() == SimService(privileged=privileged).handshake() | {"loaded_task": svc.task}
+    assert rpc(svc, "load_task", task="Task", physics_trace_dir="ignored")["error"]["code"] == "INVALID_REQUEST"
+    assert rpc(svc, "reset", run_idx=-1)["error"]["code"] == "INVALID_REQUEST"
+    assert svc.env.reset.call_count == 0 and svc._trace is None
+    responses = [
+        rpc(svc, "reset", run_idx=3, seed=5),
+        rpc(svc, "get_env_meta"),
+        rpc(svc, "ping"),
+        rpc(svc, "step_trajectory", actions=np.ones((1, 8), np.float32)),
+        rpc(svc, "get_state"),
+    ]
+    assert all(r["ok"] for r in responses)
+    for r in responses:
+        assert "privileged" not in r["data"] or r["data"]["privileged"] is privileged
+    for r in (rpc(svc, "get_state", include_privileged=True, include_subtask=True), rpc(svc, "get_scene_meshes")):
+        assert r["ok"] is privileged
+        if not privileged:
+            assert r["error"]["code"] == "PRIVILEGED_DISABLED"
+        responses.append(r)
+    for invalid in (0, -1, True, "3"):
+        error = rpc(svc, "finalize_episode", run_idx=invalid)
+        assert error["error"]["code"] == "INVALID_REQUEST" and not error["error"]["details"]
+        responses.append(error)
+    assert not private.exists() and svc.raw_obs is not None
+    wire = MsgPackNumpy().pack(responses).replace(str(svc.root).encode(), b"client-output")
+    for key in (b"trace", b"force_matrix_w", b"force_max_abs", str(private).encode()):
+        assert key not in wire and key not in caplog.text.encode()
+    if enabled:
+        original = svc._trace.seal
+
+        def check_inactive(*args):
+            assert svc.raw_obs is svc._trace is None
+            return original(*args)
+
+        monkeypatch.setattr(svc._trace, "seal", check_inactive)
+    final = rpc(svc, "finalize_episode", run_idx=3)["data"]
+    assert set(final) == {"run_idx", "success", "steps", "hdf5_path", "summary_path", "video_paths"} | (
+        {"physics_trace_id"} if enabled else set()
+    )
+    assert private.exists() is enabled
+    if enabled:
+        identifier = final["physics_trace_id"]
+        assert len(bytes.fromhex(identifier)) == 16
+        assert list(private.iterdir()) == [private / f"{identifier}.npz"]
+        assert rpc(svc, "get_physics_trace", identifier=identifier)["error"]["code"] == "UNKNOWN_OP"
+    assert rpc(svc, "finalize_episode", run_idx=3)["error"]["code"] == "NO_ACTIVE_EPISODE"
+    assert svc._export_episode.call_count == int(record)
+    assert svc._advance.call_count == 1
+    svc._summarize.assert_called_once_with(False)
+    if not privileged:
+        svc._privileged.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_physics_trace_freeze_and_reuse(trace_service, timeout):
+    svc = trace_service
+    private = svc._physics_trace_dir
+    raw = svc.env.reset.return_value[0]
+    baseline = copy.deepcopy(raw)
+    baseline["proprio_obs"]["gripper_pos"][0, 0] = 0.625
+    svc.env.reset.side_effect = [(raw, {}), (baseline, {}), (raw, {}), (raw, {})]
+    actions = np.arange(40, dtype=np.float32).reshape(5, 8)
+
+    def advance(action):
+        idx = svc._advance.call_count
+        svc.env.episode_length_buf[0] = idx
+        svc.env.all_terminated = idx == 3
+        svc.env.termination_manager.terminated = [idx == 3 and not timeout]
+        return raw, idx == 3 and not timeout, idx == 3 and timeout
+
+    svc._advance.side_effect = advance
+    assert rpc(svc, "reset", seed=1)["ok"]
+    for chunk, count in [(actions[:2], 2), (actions[2:], 1), (actions, 0)]:
+        result = rpc(svc, "step_trajectory", actions=chunk, stop_on_terminate=False)["data"]
+        assert result["steps_executed"] == count
+        assert not private.exists()
+    assert svc._advance.call_count == 3
+    first = rpc(svc, "finalize_episode")["data"]
+    svc._export_episode.assert_not_called()
+    svc.env.all_terminated = False
+    assert rpc(svc, "reset", seed=1)["ok"]
+    second = rpc(svc, "finalize_episode")["data"]
+    assert first["physics_trace_id"] != second["physics_trace_id"] and len(list(private.iterdir())) == 2
+    for result, steps in [(first, 3), (second, 0)]:
+        assert result["steps"] == steps
+        path = private / (result["physics_trace_id"] + ".npz")
+        with np.load(path, allow_pickle=False) as data:
+            np.testing.assert_array_equal(data["step_idx"], np.arange(steps + 1))
+            np.testing.assert_array_equal(data["action"][1:], actions[:steps])
+            assert data["gripper_pos"][0] == (0.625 if steps else 0.25)
+            assert not data["discontinuity"].any()
+            if steps:
+                np.testing.assert_array_equal(data["terminated"], [False] * 3 + [not timeout])
+                np.testing.assert_array_equal(data["truncated"], [False] * 3 + [timeout])
+
+
+def test_physics_trace_failure_cannot_retry_or_change_actions(trace_service, monkeypatch, caplog):
+    svc = trace_service
+    assert rpc(svc, "reset")["ok"]
+    failure = OSError(str(svc._physics_trace_dir))
+    monkeypatch.setattr(svc._trace, "_snapshot", Mock(side_effect=failure))
+    monkeypatch.setattr(np, "savez", Mock(side_effect=failure))
+    actions = np.arange(24, dtype=np.float32).reshape(3, 8)
+    assert rpc(svc, "step_trajectory", actions=actions)["data"]["steps_executed"] == 3
+    assert svc._trace.dropped == 3 and svc._trace.count == 1
+    assert not caplog.records
+    final = rpc(svc, "finalize_episode")["data"]
+    assert final["steps"] == 3 and "physics_trace_id" not in final
+    assert not list(svc._physics_trace_dir.iterdir()) and str(svc._physics_trace_dir) not in caplog.text
+    np.testing.assert_array_equal([call.args[0] for call in svc._advance.call_args_list], actions)
+    assert svc._trace is svc.raw_obs is None
+    assert rpc(svc, "finalize_episode")["error"]["code"] == "NO_ACTIVE_EPISODE"
+    svc._export_episode.assert_called_once()
+
+
+@pytest.mark.parametrize("close", ["close_task", "close"])
+def test_close_discards_unsealed_trace(trace_service, monkeypatch, close):
+    svc = trace_service
+    monkeypatch.setitem(sys.modules, "robolab.core.world.world_state", SimpleNamespace(clear_world_cache=Mock()))
+    assert rpc(svc, "reset")["ok"] and svc._trace.count == 1
+    getattr(svc, close)()
+    assert svc._trace is svc.env is svc.raw_obs is None
+    assert not svc._physics_trace_dir.exists()
+
+
+@pytest.mark.parametrize("privileged", [False, True])
+def test_load_task_trace_does_not_grant_privileges_or_require_recording(monkeypatch, tmp_path, privileged):
+    _, cfg = _install_fake_load_task_deps(monkeypatch, tmp_path)
+    private = tmp_path / "evidence"
+    svc = SimService(privileged=privileged, physics_trace_dir=private)
+    meta = rpc(svc, "load_task", task="BananaInBowlTask", output_dir=str(tmp_path / "output"), record=False)["data"]
+    assert meta["privileged"] is privileged and ("scene_usd_path" in meta) is privileged
+    assert str(private) not in str(meta) and "physics_trace" not in meta
+    assert not private.exists() and cfg.recorders.dataset_export_mode == "none"
+    assert (cfg.recorders.record_subtask_completion is not None) is privileged
+    assert (cfg.recorders.record_bbox is not None) is privileged
+    assert rpc(svc, "close_task")["ok"]
+
+
+def test_trace_setup_failure_is_isolated_until_finalize(trace_service, caplog):
+    svc = trace_service
+    svc.env.scene.sensors.clear()
+    assert rpc(svc, "reset")["ok"]
+    assert rpc(svc, "step_trajectory", actions=np.ones((1, 8), np.float32))["data"]["total_steps"] == 1
+    assert not caplog.records
+    assert "physics_trace_id" not in rpc(svc, "finalize_episode")["data"]
+    assert not svc._physics_trace_dir.exists() and str(svc._physics_trace_dir) not in caplog.text

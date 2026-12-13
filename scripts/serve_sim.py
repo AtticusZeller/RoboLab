@@ -15,6 +15,10 @@ def main():
     parser.add_argument(
         "--privileged", action="store_true", help="Allow simulator state, geometry and subtask queries."
     )
+    parser.add_argument(
+        "--physics-trace-dir",
+        help="Archive privileged physics evidence in a separate owner-only server directory (default: disabled).",
+    )
     args = parser.parse_args()
 
     import cv2
@@ -24,7 +28,8 @@ def main():
     try:
         from robolab.eval.sim_service import SimService, serve_sim
 
-        serve_sim(SimService(args.device, args.privileged), args.host, args.port, app.is_running)
+        service = SimService(args.device, args.privileged, physics_trace_dir=args.physics_trace_dir)
+        serve_sim(service, args.host, args.port, app.is_running)
     finally:
         app.close()
 
