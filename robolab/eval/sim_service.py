@@ -657,6 +657,7 @@ class SimService:
             episode_results=results,
             episode_results_file=results_file,
             enable_subtask_progress=include_subtask,
+            record=self.record,
         )
 
     def finalize_episode(self, run_idx=0, include_subtask=False):

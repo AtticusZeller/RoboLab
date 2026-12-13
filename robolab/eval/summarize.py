@@ -196,8 +196,10 @@ def build_run_summary(
         # per-event score in the v2 events log).
         if final_score is not None:
             summary["score"] = final_score
-        elif events_list:
-            summary["score"] = events_list[-1].get("score")
+        elif events_list and events_list[-1].get("score") is not None:
+            summary["score"] = events_list[-1]["score"]
+        elif final_info is not None:
+            summary["score"] = final_info.get("score")
         else:
             summary["score"] = None
 
@@ -247,6 +249,7 @@ def summarize_run(
     instruction_type: str | list[str] | None = None,
     task_name: str | None = None,
     extra_fields: dict | None = None,
+    record: bool = True,
 ) -> dict:
     """Fold the outputs of :func:`run_episode` into ``episode_results``.
 
@@ -301,10 +304,14 @@ def summarize_run(
 
     for r in env_results:
         env_id = r["env_id"]
-        traj_data = load_demo_data(hdf5_path, f"demo_{env_id}")
-        traj_metrics = compute_episode_metrics(traj_data, dt=dt) if traj_data else None
+        if record:
+            traj_data = load_demo_data(hdf5_path, f"demo_{env_id}")
+            traj_metrics = compute_episode_metrics(traj_data, dt=dt) if traj_data else None
+            final_score = _read_final_score_from_hdf5(hdf5_path, env_id)
+        else:
+            traj_metrics = None
+            final_score = None
         final_info = final_infos[env_id] if final_infos else None
-        final_score = _read_final_score_from_hdf5(hdf5_path, env_id)
 
         events_list_for_env = (
             per_env_events_list[env_id] if env_id < len(per_env_events_list) else []
